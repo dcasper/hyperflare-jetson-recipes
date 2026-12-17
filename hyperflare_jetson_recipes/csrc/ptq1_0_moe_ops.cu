@@ -2539,6 +2539,80 @@ __global__ void moe_build_adaptive_tile_table_16_32_kernel(
     }
 }
 
+
+// Lean 3-bucket adaptive 16/32/64 tile builder for chunk >= 256:
+//   rem > 32 -> t64 (len = min(rem, 64), <= T/33 tiles)
+//   rem > 16 -> t32 (len = rem,          <= min(E, T/17) tiles)
+//   rem > 0  -> t16 (len = rem,          <= min(E, T) tiles)
+// Keeps total grid-Y at M=512 (T=4096, E=128) to 380 vs 368 for 16/32 while
+// eliminating duplicate weight reads for experts with 33..64 routed tokens.
+__launch_bounds__(256, 1)
+__global__ void moe_build_adaptive_tile_table_16_32_64_kernel(
+    const int32_t * __restrict__ topk_ids,
+    int32_t * __restrict__ sorted_slot_ids,
+    int32_t * __restrict__ t16_expert, int32_t * __restrict__ t16_start, int32_t * __restrict__ t16_len,
+    int32_t * __restrict__ t32_expert, int32_t * __restrict__ t32_start, int32_t * __restrict__ t32_len,
+    int32_t * __restrict__ t64_expert, int32_t * __restrict__ t64_start, int32_t * __restrict__ t64_len,
+    const int T, const int E,
+    const int max_t16, const int max_t32, const int max_t64
+) {
+    __shared__ int32_t sm_counts[256];
+    __shared__ int32_t sm_write_ptr[256];
+    __shared__ int32_t sm_n16, sm_n32, sm_n64;
+
+    const int th = threadIdx.x;
+    if (th < E) sm_counts[th] = 0;
+    __syncthreads();
+
+    for (int t = th; t < T; t += 256) {
+        const int e = topk_ids[t];
+        if (e >= 0 && e < E) atomicAdd(&sm_counts[e], 1);
+    }
+    __syncthreads();
+
+    if (th == 0) {
+        int off = 0;
+        int n16 = 0, n32 = 0, n64 = 0;
+        for (int e = 0; e < E; ++e) {
+            const int c = sm_counts[e];
+            sm_write_ptr[e] = off;
+            int cur = off;
+            int rem = c;
+            while (rem > 32 && n64 < max_t64) {
+                const int len = (rem >= 64) ? 64 : rem;
+                t64_expert[n64] = e; t64_start[n64] = cur; t64_len[n64] = len;
+                ++n64; cur += len; rem -= len;
+            }
+            while (rem > 16 && n32 < max_t32) {
+                const int len = (rem >= 32) ? 32 : rem;
+                t32_expert[n32] = e; t32_start[n32] = cur; t32_len[n32] = len;
+                ++n32; cur += len; rem -= len;
+            }
+            while (rem > 0 && n16 < max_t16) {
+                const int len = (rem >= 16) ? 16 : rem;
+                t16_expert[n16] = e; t16_start[n16] = cur; t16_len[n16] = len;
+                ++n16; cur += len; rem -= len;
+            }
+            off += c;
+        }
+        sm_n16 = n16; sm_n32 = n32; sm_n64 = n64;
+    }
+    __syncthreads();
+
+    const int n16 = sm_n16, n32 = sm_n32, n64 = sm_n64;
+    for (int i = n16 + th; i < max_t16; i += 256) { t16_expert[i] = -1; t16_start[i] = 0; t16_len[i] = 0; }
+    for (int i = n32 + th; i < max_t32; i += 256) { t32_expert[i] = -1; t32_start[i] = 0; t32_len[i] = 0; }
+    for (int i = n64 + th; i < max_t64; i += 256) { t64_expert[i] = -1; t64_start[i] = 0; t64_len[i] = 0; }
+
+    for (int t = th; t < T; t += 256) {
+        const int e = topk_ids[t];
+        if (e >= 0 && e < E) {
+            const int pos = atomicAdd(&sm_write_ptr[e], 1);
+            sorted_slot_ids[pos] = t;
+        }
+    }
+}
+
 __launch_bounds__(256, 4)
 __global__ void moe_zero_fp32_kernel(
     float * __restrict__ buf, const int64_t n_elems,
@@ -3899,8 +3973,12 @@ __global__ void b4b10_slab_w2_bulk_kernel(
     const int32_t * __restrict__ tile_len,
     const float * __restrict__ topk_weights,
     float * __restrict__ out_fp32,
-    const int bpr, const int num_y_rows, const int K_top, const int N
+    const int bpr, const int num_y_rows, const int K_top, const int N,
+    const int32_t * __restrict__ d_active_m = nullptr
 ) {
+    if constexpr (BM > 16) {
+        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+    }
     constexpr int THREADS = (BN / 16) * 32;
     constexpr int NT = BM / 8;
 
@@ -3976,35 +4054,48 @@ __global__ void b4b10_slab_w2_bulk_kernel(
     const int clane_lo = warp_n * 8 + (gid >> 1);
     const int clane_hi = clane_lo + 4;
 
-    for (int kb0 = 0; kb0 < bpr; kb0 += CHUNK_KB) {
-        if (kb0 > 0) {
-            __syncthreads();
+    auto run_w2_kloop = [&]<int ACT_NT>() {
+        constexpr int ACT_BM = ACT_NT * 8;
+        float (&acc_sub)[ACT_NT][4] = *reinterpret_cast<float (*)[ACT_NT][4]>(acc);
+        for (int kb0 = 0; kb0 < bpr; kb0 += CHUNK_KB) {
+            if (kb0 > 0) {
+                __syncthreads();
+                const int cur_c = min(CHUNK_KB, bpr - kb0);
+                for (int idx = th; idx < cur_c * ACT_BM * 8; idx += THREADS) {
+                    const int ck = idx / (ACT_BM * 8);
+                    const int rem = idx - ck * (ACT_BM * 8);
+                    const int br = rem >> 3;
+                    const int bc = rem & 7;
+                    cp_async_cg_16(&sm_b_chunk[ck][br][bc], y_tc_base + ((int64_t)(kb0 + ck) * num_y_rows + sm_yrow[br]) * 8 + bc);
+                }
+                cp_async_commit();
+                for (int idx = th; idx < cur_c * ACT_BM; idx += THREADS) {
+                    const int ck = idx / ACT_BM;
+                    const int br = idx - ck * ACT_BM;
+                    sm_db_chunk[ck][br] = __ldg(y_db_base + (int64_t)(kb0 + ck) * num_y_rows + sm_yrow[br]);
+                }
+                cp_async_wait<0>();
+                __syncthreads();
+            }
             const int cur_c = min(CHUNK_KB, bpr - kb0);
-            for (int idx = th; idx < cur_c * BM * 8; idx += THREADS) {
-                const int ck = idx / (BM * 8);
-                const int rem = idx - ck * (BM * 8);
-                const int br = rem >> 3;
-                const int bc = rem & 7;
-                cp_async_cg_16(&sm_b_chunk[ck][br][bc], y_tc_base + ((int64_t)(kb0 + ck) * num_y_rows + sm_yrow[br]) * 8 + bc);
-            }
-            cp_async_commit();
-            for (int idx = th; idx < cur_c * BM; idx += THREADS) {
-                const int ck = idx / BM;
-                const int br = idx - ck * BM;
-                sm_db_chunk[ck][br] = __ldg(y_db_base + (int64_t)(kb0 + ck) * num_y_rows + sm_yrow[br]);
-            }
-            cp_async_wait<0>();
-            __syncthreads();
-        }
-        const int cur_c = min(CHUNK_KB, bpr - kb0);
 #pragma unroll 1
-        for (int ck = 0; ck < cur_c; ++ck) {
-            const int kb = kb0 + ck;
-            b4b10_imad_hoist_tc128_do_1blk<NT>(
-                sm_q26 + kb * (B4_CHUNK_U4 * 16), sm_sc + kb * 32,
-                sm_b_chunk[ck], sm_db_chunk[ck],
-                clane_lo, clane_hi, is_up, gid, tid, acc);
+            for (int ck = 0; ck < cur_c; ++ck) {
+                const int kb = kb0 + ck;
+                b4b10_imad_hoist_tc128_do_1blk<ACT_NT>(
+                    sm_q26 + kb * (B4_CHUNK_U4 * 16), sm_sc + kb * 32,
+                    sm_b_chunk[ck], sm_db_chunk[ck],
+                    clane_lo, clane_hi, is_up, gid, tid, acc_sub);
+            }
         }
+    };
+    if constexpr (BM == 64) {
+        if (len <= 48) {
+            run_w2_kloop.template operator()<6>();
+        } else {
+            run_w2_kloop.template operator()<8>();
+        }
+    } else {
+        run_w2_kloop.template operator()<NT>();
     }
 
     const int raw_row0 = row_blk * BN;
@@ -4040,6 +4131,7 @@ void ensure_b4b10_prefill_max_shared() {
     };
     sm((const void *)b4b10_slab_w2_bulk_kernel<16, 64, 6, 3>);
     sm((const void *)b4b10_slab_w2_bulk_kernel<32, 64, 3, 3>);
+    sm((const void *)b4b10_slab_w2_bulk_kernel<64, 64, 2, 2>);
     done = true;
 }
 
@@ -4260,8 +4352,12 @@ __global__ void b4b10_v35_db_w13_kernel(
     const int32_t * __restrict__ tile_len,
     __nv_bfloat16 * __restrict__ dst,
     const int bpr, const int num_y_rows, const int K_top, const int N,
-    const float gate_cap, const float up_cap
+    const float gate_cap, const float up_cap,
+    const int32_t * __restrict__ d_active_m = nullptr
 ) {
+    if constexpr (BM > 16) {
+        if (d_active_m != nullptr && d_active_m[0] <= (BM - 16)) return;
+    }
     constexpr int THREADS = (BN / 16) * 32;
     constexpr int NT = BM / 8;
 
@@ -4309,45 +4405,61 @@ __global__ void b4b10_v35_db_w13_kernel(
     cp_async_wait<0>();
     __syncthreads();
 
-    float acc[NT][4];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) { acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f; }
-
     const int wt_loc = (warp_n >> 1 < wt_cnt) ? (warp_n >> 1) : 0;
     const int half_wt = warp_n & 1;
     const int is_up = gid & 1;
     const int pair_lo = half_wt * 8 + (gid >> 1);
     const int pair_hi = pair_lo + 4;
 
+    float acc[NT][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) { acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f; }
+
+    auto run_w13_kloop = [&]<int ACT_NT>() {
+        float (&acc_sub)[ACT_NT][4] = *reinterpret_cast<float (*)[ACT_NT][4]>(acc);
 #pragma unroll 1
-    for (int it = 0; it < iters; ++it) {
-        const int wst = it & 1;
-        const int nwst = wst ^ 1;
-        const uint8_t * w_ptr = reinterpret_cast<const uint8_t *>(sm_q26[wst] + wt_loc * B4_CHUNK_U4);
-        const uint32_t * sc_ptr = reinterpret_cast<const uint32_t *>(sm_sc[wst] + wt_loc * 8);
+        for (int it = 0; it < iters; ++it) {
+            const int wst = it & 1;
+            const int nwst = wst ^ 1;
+            const uint8_t * w_ptr = reinterpret_cast<const uint8_t *>(sm_q26[wst] + wt_loc * B4_CHUNK_U4);
+            const uint32_t * sc_ptr = reinterpret_cast<const uint32_t *>(sm_sc[wst] + wt_loc * 8);
 
-        // Half 0 (kb = 2*it): prefetch b(2*it+1) + w(it+1) overlapped with slane=0 compute
-        stage_b_kb_async<THREADS, BM>(sm_b_buf[1], sm_db_buf[1], y_tc_base, y_db_base, sm_yrow, it * 2 + 1, num_y_rows, th);
-        if (it + 1 < iters) {
-            stage_w13_it_async<THREADS, 1>(sm_q26[nwst], sm_sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
-        }
-        cp_async_commit();
-        b4b10_v35_tc128_do_1blk<NT, 1>(
-            w_ptr, sc_ptr, sm_b_buf[0], sm_db_buf[0], pair_lo * 2, pair_hi * 2, is_up, gid, tid, acc);
-        cp_async_wait<0>();
-        __syncthreads();
-
-        // Half 1 (kb = 2*it+1): prefetch b(2*it+2) overlapped with slane=1 compute
-        if (it + 1 < iters) {
-            stage_b_kb_async<THREADS, BM>(sm_b_buf[0], sm_db_buf[0], y_tc_base, y_db_base, sm_yrow, it * 2 + 2, num_y_rows, th);
+            // Half 0 (kb = 2*it): prefetch b(2*it+1) + w(it+1) overlapped with slane=0 compute
+            stage_b_kb_async<THREADS, ACT_NT * 8>(
+                reinterpret_cast<uint4 (*)[8]>(sm_b_buf[1]), sm_db_buf[1],
+                y_tc_base, y_db_base, sm_yrow, it * 2 + 1, num_y_rows, th);
+            if (it + 1 < iters) {
+                stage_w13_it_async<THREADS, 1>(sm_q26[nwst], sm_sc[nwst], w13_q26, w13_scales, chunk0, iters, wt_cnt, it + 1, th);
+            }
             cp_async_commit();
-        }
-        b4b10_v35_tc128_do_1blk<NT, 1>(
-            w_ptr, sc_ptr, sm_b_buf[1], sm_db_buf[1], pair_lo * 2 + 1, pair_hi * 2 + 1, is_up, gid, tid, acc);
-        if (it + 1 < iters) {
+            b4b10_v35_tc128_do_1blk<ACT_NT, 1>(
+                w_ptr, sc_ptr, sm_b_buf[0], sm_db_buf[0], pair_lo * 2, pair_hi * 2, is_up, gid, tid, acc_sub);
             cp_async_wait<0>();
             __syncthreads();
+
+            // Half 1 (kb = 2*it+1): prefetch b(2*it+2) overlapped with slane=1 compute
+            if (it + 1 < iters) {
+                stage_b_kb_async<THREADS, ACT_NT * 8>(
+                    reinterpret_cast<uint4 (*)[8]>(sm_b_buf[0]), sm_db_buf[0],
+                    y_tc_base, y_db_base, sm_yrow, it * 2 + 2, num_y_rows, th);
+                cp_async_commit();
+            }
+            b4b10_v35_tc128_do_1blk<ACT_NT, 1>(
+                w_ptr, sc_ptr, sm_b_buf[1], sm_db_buf[1], pair_lo * 2 + 1, pair_hi * 2 + 1, is_up, gid, tid, acc_sub);
+            if (it + 1 < iters) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
         }
+    };
+    if constexpr (BM == 64) {
+        if (len <= 48) {
+            run_w13_kloop.template operator()<6>();
+        } else {
+            run_w13_kloop.template operator()<8>();
+        }
+    } else {
+        run_w13_kloop.template operator()<NT>();
     }
 
     const int raw_row0 = row_blk * BN;
@@ -4383,6 +4495,11 @@ static inline void ensure_v35_db_w13_max_shared() {
     );
     cudaFuncSetAttribute(
         (const void *)b4b10_v35_db_w13_kernel<16, 64, 6>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared
+    );
+    cudaFuncSetAttribute(
+        (const void *)b4b10_v35_db_w13_kernel<64, 64, 2>,
         cudaFuncAttributePreferredSharedMemoryCarveout,
         cudaSharedmemCarveoutMaxShared
     );
@@ -4567,7 +4684,10 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     torch::Tensor t32_expert, torch::Tensor t32_start, torch::Tensor t32_len,
     torch::Tensor q8_in_tc, torch::Tensor inter_sorted, torch::Tensor q8_inter_tc,
     torch::Tensor down_slot, torch::Tensor out, bool skip_quant_in,
-    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt,
+    c10::optional<torch::Tensor> t64_expert_opt = c10::nullopt,
+    c10::optional<torch::Tensor> t64_start_opt = c10::nullopt,
+    c10::optional<torch::Tensor> t64_len_opt = c10::nullopt
 ) {
     v34_b4b10::ensure_b4b10_prefill_max_shared();
     v35_moe_prod::ensure_v35_db_w13_max_shared();
@@ -4614,8 +4734,25 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     float * accum_ptr = down_slot.data_ptr<float>();
     auto * out_ptr = reinterpret_cast<__nv_bfloat16 *>(out.data_ptr());
 
-    moe_build_adaptive_tile_table_16_32_kernel<<<1, 256, 0, stream>>>(
-        ids_ptr, s_slots, t16_e, t16_s, t16_l, t32_e, t32_s, t32_l, T, E, max_t16, max_t32);
+    const bool use_t64 = t64_expert_opt.has_value() && t64_expert_opt->defined()
+        && t64_start_opt.has_value() && t64_start_opt->defined()
+        && t64_len_opt.has_value() && t64_len_opt->defined();
+    int32_t * t64_e = use_t64 ? t64_expert_opt->data_ptr<int32_t>() : nullptr;
+    int32_t * t64_s = use_t64 ? t64_start_opt->data_ptr<int32_t>() : nullptr;
+    int32_t * t64_l = use_t64 ? t64_len_opt->data_ptr<int32_t>() : nullptr;
+    const int max_t64 = use_t64 ? (int)t64_expert_opt->size(0) : 0;
+
+    if (use_t64) {
+        moe_build_adaptive_tile_table_16_32_64_kernel<<<1, 256, 0, stream>>>(
+            ids_ptr, s_slots,
+            t16_e, t16_s, t16_l,
+            t32_e, t32_s, t32_l,
+            t64_e, t64_s, t64_l,
+            T, E, max_t16, max_t32, max_t64);
+    } else {
+        moe_build_adaptive_tile_table_16_32_kernel<<<1, 256, 0, stream>>>(
+            ids_ptr, s_slots, t16_e, t16_s, t16_l, t32_e, t32_s, t32_l, T, E, max_t16, max_t32);
+    }
     if (!skip_quant_in) {
         launch_quantize_q8_128_moe(x_ptr, signs_in, q8_in_ptr, bpr_H, M, true, use_fwht128, stream, am, 1);
     }
@@ -4624,22 +4761,29 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     const size_t smem2 = (size_t)bpr_I * (size_t)(v34_b4b10::B4_CHUNK_U4 * 16 + 128);
     const unsigned grid2_x = (unsigned)((H + 63) / 64);
 
-    // v3.5 Production Winner #3: W13_MODE=1 (b4b10_v35_db_w13<32,64,4> & <16,64,6>, -52% SMEM, inter_ulp=0)
-    // Stock v3.4 b4b10_slab_w2_bulk (V4 fused FP32 atomicAdd) and decode kernels remain 100% unchanged.
+    // v3.5 DB-W13 + optional BM=64 (dynamic ACT_NT in {6,8}) for chunk >= 256 (0 spills, bit-exact)
+    if (use_t64 && max_t64 > 0) {
+        v35_moe_prod::b4b10_v35_db_w13_kernel<64, 64, 2><<<dim3(grid1_x, (unsigned)max_t64), 128, 0, stream>>>(
+            w13_q, w13_s, q8_in_ptr, s_slots, t64_e, t64_s, t64_l, inter_ptr, bpr_H, M, K_top, I, (float)gate_softcap, (float)up_softcap, am);
+    }
     v35_moe_prod::b4b10_v35_db_w13_kernel<32, 64, 4><<<dim3(grid1_x, (unsigned)max_t32), 128, 0, stream>>>(
-        w13_q, w13_s, q8_in_ptr, s_slots, t32_e, t32_s, t32_l, inter_ptr, bpr_H, M, K_top, I, (float)gate_softcap, (float)up_softcap);
+        w13_q, w13_s, q8_in_ptr, s_slots, t32_e, t32_s, t32_l, inter_ptr, bpr_H, M, K_top, I, (float)gate_softcap, (float)up_softcap, am);
     v35_moe_prod::b4b10_v35_db_w13_kernel<16, 64, 6><<<dim3(grid1_x, (unsigned)max_t16), 128, 0, stream>>>(
-        w13_q, w13_s, q8_in_ptr, s_slots, t16_e, t16_s, t16_l, inter_ptr, bpr_H, M, K_top, I, (float)gate_softcap, (float)up_softcap);
+        w13_q, w13_s, q8_in_ptr, s_slots, t16_e, t16_s, t16_l, inter_ptr, bpr_H, M, K_top, I, (float)gate_softcap, (float)up_softcap, am);
 
     launch_quantize_q8_128_moe(inter_ptr, signs_down, q8_inter_ptr, bpr_I, T, true, use_fwht128, stream, am, K_top);
 
     const int64_t n_elems = (int64_t)M * H;
     const unsigned grid_vec = (unsigned)((((n_elems + 3) / 4) + 255) / 256);
     moe_zero_fp32_kernel<<<grid_vec, 256, 0, stream>>>(accum_ptr, n_elems, am, H);
+    if (use_t64 && max_t64 > 0) {
+        v34_b4b10::b4b10_slab_w2_bulk_kernel<64, 64, 2, 2><<<dim3(grid2_x, (unsigned)max_t64), 128, smem2, stream>>>(
+            w2_q, w2_s, q8_inter_ptr, s_slots, t64_e, t64_s, t64_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
+    }
     v34_b4b10::b4b10_slab_w2_bulk_kernel<32, 64, 3, 3><<<dim3(grid2_x, (unsigned)max_t32), 128, smem2, stream>>>(
-        w2_q, w2_s, q8_inter_ptr, s_slots, t32_e, t32_s, t32_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H);
+        w2_q, w2_s, q8_inter_ptr, s_slots, t32_e, t32_s, t32_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
     v34_b4b10::b4b10_slab_w2_bulk_kernel<16, 64, 6, 3><<<dim3(grid2_x, (unsigned)max_t16), 128, smem2, stream>>>(
-        w2_q, w2_s, q8_inter_ptr, s_slots, t16_e, t16_s, t16_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H);
+        w2_q, w2_s, q8_inter_ptr, s_slots, t16_e, t16_s, t16_l, wts_ptr, accum_ptr, bpr_I, T, K_top, H, am);
     moe_fp32_to_bf16_kernel<<<grid_vec, 256, 0, stream>>>(accum_ptr, out_ptr, n_elems, am, H);
 }
 
@@ -4848,5 +4992,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("t32_expert"), py::arg("t32_start"), py::arg("t32_len"),
           py::arg("q8_in"), py::arg("inter_sorted"), py::arg("q8_inter"), py::arg("down_slot"), py::arg("out"),
           py::arg("skip_quant_in") = false,
-          py::arg("d_active_m") = c10::nullopt);
+          py::arg("d_active_m") = c10::nullopt,
+          py::arg("t64_expert") = c10::nullopt,
+          py::arg("t64_start") = c10::nullopt,
+          py::arg("t64_len") = c10::nullopt);
 }

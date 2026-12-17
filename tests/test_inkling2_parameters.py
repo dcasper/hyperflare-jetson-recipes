@@ -143,3 +143,57 @@ def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_t
     assert prepared_vis["vision"]["feature_slots"] == 1
     assert prepared_vis["vision"]["max_images"] > 0
     assert IMAGE_TOKEN_ID not in prepared_vis["frontend"].get("rejected_tokens", [])
+
+
+def test_moe_max_adaptive_tiles_3b_bounds_and_coverage():
+    """Verify 3-bucket 16/32/64 tile upper bounds cover all worst-case and skewed routing counts."""
+    from hyperflare_jetson_recipes.components.ptq1_0_moe import (
+        moe_max_adaptive_tiles,
+        moe_max_adaptive_tiles_3b,
+    )
+
+    E, K_top = 128, 8
+    for M in (256, 384, 512, 640, 768):
+        T = M * K_top
+        max_t16, max_t32, max_t64 = moe_max_adaptive_tiles_3b(M, K_top, E)
+
+        # Simulate exact kernel tile partitioning on adversarial distributions:
+        # (a) maximize t64 (all experts at 33 slots), (b) maximize t32 (17 slots),
+        # (c) maximize t16 (1 slot), (d) heavy single-expert hot spot, (e) uniform.
+        distributions = [
+            [33] * (T // 33) + ([T % 33] if T % 33 else []),
+            [17] * min(E, T // 17),
+            [1] * min(E, T),
+            [M] * K_top,
+            [T // E] * E,
+        ]
+        for counts in distributions:
+            counts = (counts + [0] * E)[:E]
+            n16 = n32 = n64 = covered = 0
+            for c in counts:
+                rem = c
+                while rem > 32:
+                    step = 64 if rem >= 64 else rem
+                    n64 += 1
+                    covered += step
+                    rem -= step
+                while rem > 16:
+                    step = 32 if rem >= 32 else rem
+                    n32 += 1
+                    covered += step
+                    rem -= step
+                while rem > 0:
+                    step = 16 if rem >= 16 else rem
+                    n16 += 1
+                    covered += step
+                    rem -= step
+            assert covered == sum(counts)
+            assert n16 <= max_t16
+            assert n32 <= max_t32
+            assert n64 <= max_t64
+
+    # Grid-Y budget check at M=512: 3-bucket (380) stays within +12 of 2-bucket 16/32 (368)
+    s16, s32 = moe_max_adaptive_tiles(512, K_top, E)
+    t16, t32, t64 = moe_max_adaptive_tiles_3b(512, K_top, E)
+    assert (s16, s32) == (128, 240)
+    assert (t16, t32, t64) == (128, 128, 124)
