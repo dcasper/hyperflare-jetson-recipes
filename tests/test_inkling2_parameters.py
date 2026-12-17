@@ -83,6 +83,17 @@ def test_inkling2_parameters_adjust_rank_costs_for_chunks_128_384_512():
         assert adjusted.image_state_row_bytes == baseline_128.image_state_row_bytes + expected_ring_delta
 
 
+def test_cross_recipe_isolation_defaults():
+    import inspect
+    from ignition.components.sampling import PreparedSampling
+    from hyperflare_jetson_recipes.components.pq2_q8_linear import Q4Linear
+    from hyperflare_jetson_recipes.components.runtime_helpers import PreparedGeneration, PreparedResume
+
+    assert inspect.signature(Q4Linear.__init__).parameters["use_hmma_prefill"].default is False
+    assert inspect.signature(PreparedGeneration.__init__).parameters["sampling_cls"].default is PreparedSampling
+    assert inspect.signature(PreparedResume.__init__).parameters["sampling_cls"].default is PreparedSampling
+
+
 def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_token():
     cfg = Inkling2MiniConfig(
         name="Inkling-2-Mini",

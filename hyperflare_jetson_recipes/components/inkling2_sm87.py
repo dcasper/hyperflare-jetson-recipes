@@ -136,6 +136,18 @@ def op_fused_gate_mix_rmsnorm_fwht128_q8_128(
     )
 
 
+@torch.library.custom_op("inkling2::sconv_static_pair", mutates_args=("hist0", "out0", "hist1", "out1"))
+def op_sconv_static_pair(
+    x0: torch.Tensor, w0: torch.Tensor, hist0: torch.Tensor, out0: torch.Tensor,
+    x1: torch.Tensor, w1: torch.Tensor, hist1: torch.Tensor, out1: torch.Tensor,
+    state_rows: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor,
+    cu_seqlens_q: torch.Tensor, commit: bool,
+) -> None:
+    _inkling2_ext().inkling2_sconv_static_pair(
+        x0, w0, hist0, out0, x1, w1, hist1, out1, state_rows, starts, lengths, cu_seqlens_q, commit
+    )
+
+
 @torch.library.custom_op("inkling2::sconv_static", mutates_args=("history", "out"))
 def op_sconv_static(
     x: torch.Tensor, weight: torch.Tensor, history: torch.Tensor,
@@ -256,21 +268,6 @@ def op_qkv_prep_write_k4v8(
     )
 
 
-@torch.library.custom_op("inkling2::attn_decode_k4v8", mutates_args=("partial_o", "partial_ml", "out"))
-def op_attn_decode_k4v8(
-    q: torch.Tensor, rel: torch.Tensor, rpb_rows: torch.Tensor, sinks: torch.Tensor,
-    k_cache: torch.Tensor, ksf_cache: torch.Tensor, v_cache: torch.Tensor,
-    state_rows: torch.Tensor, starts: torch.Tensor, lengths: torch.Tensor, page_table: torch.Tensor,
-    partial_o: torch.Tensor, partial_ml: torch.Tensor, out: torch.Tensor,
-    ring_len: int, window_size: int, num_splits: int, qk_scale: float,
-) -> None:
-    _inkling2_ext().inkling2_attn_decode_k4v8(
-        q, rel, rpb_rows, sinks, k_cache, ksf_cache, v_cache,
-        state_rows, starts, lengths, page_table, partial_o, partial_ml, out,
-        ring_len, window_size, num_splits, qk_scale,
-    )
-
-
 @torch.library.custom_op("inkling2::attn_prefill_k4v8", mutates_args=("out",))
 def op_attn_prefill_k4v8(
     q: torch.Tensor, rel: torch.Tensor, rpb_rows: torch.Tensor, sinks: torch.Tensor,
@@ -307,8 +304,9 @@ def op_attn_verify_k4v8(
 def op_topk8_router(
     logits: torch.Tensor, bias: torch.Tensor,
     topk_ids: torch.Tensor, topk_weights: torch.Tensor, route_scale: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _inkling2_ext().inkling2_topk8_router(logits, bias, topk_ids, topk_weights, route_scale)
+    _inkling2_ext().inkling2_topk8_router(logits, bias, topk_ids, topk_weights, route_scale, d_active_m)
 
 
 @torch.library.custom_op("inkling2::sigmoid_gate_bf16", mutates_args=("out",))
@@ -400,6 +398,24 @@ def op_bf16_linear_small_m(
     _inkling2_ext().inkling2_bf16_linear_small_m(x, w, bias, out)
 
 
+@torch.library.custom_op("inkling2::bf16_linear_3x", mutates_args=("y0", "y1", "y2"))
+def op_bf16_linear_3x(
+    x0: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor,
+    w0: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor,
+    y0: torch.Tensor, y1: torch.Tensor, y2: torch.Tensor,
+) -> None:
+    _inkling2_ext().inkling2_bf16_linear_3x(x0, x1, x2, w0, w1, w2, y0, y1, y2)
+
+
+@torch.library.custom_op("inkling2::bf16_linear_2x", mutates_args=("y0", "y1"))
+def op_bf16_linear_2x(
+    x0: torch.Tensor, x1: torch.Tensor,
+    w0: torch.Tensor, w1: torch.Tensor,
+    y0: torch.Tensor, y1: torch.Tensor,
+) -> None:
+    _inkling2_ext().inkling2_bf16_linear_2x(x0, x1, w0, w1, y0, y1)
+
+
 @torch.library.custom_op("inkling2::dspark_mix_features", mutates_args=("out",))
 def op_dspark_mix_features(
     features: torch.Tensor, alpha_row: torch.Tensor, norm_w: torch.Tensor, out: torch.Tensor, eps: float,
@@ -437,6 +453,49 @@ def bf16_linear(
     return y
 
 
+def bf16_linear_3x(
+    x0: torch.Tensor, x1: torch.Tensor, x2: torch.Tensor,
+    w0: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = int(x0.shape[0])
+    K = int(x0.shape[1])
+    N = int(w0.shape[0])
+    if M in (1, 2, 4, 8) and (K & 63) == 0 and (N & 15) == 0:
+        y0 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
+        y1 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
+        y2 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
+        op_bf16_linear_3x(
+            x0.contiguous(), x1.contiguous(), x2.contiguous(),
+            w0.contiguous(), w1.contiguous(), w2.contiguous(),
+            y0, y1, y2,
+        )
+        return y0, y1, y2
+    return (
+        bf16_linear(x0, w0),
+        bf16_linear(x1, w1),
+        bf16_linear(x2, w2),
+    )
+
+
+def bf16_linear_2x(
+    x0: torch.Tensor, x1: torch.Tensor,
+    w0: torch.Tensor, w1: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M = int(x0.shape[0])
+    K = int(x0.shape[1])
+    N = int(w0.shape[0])
+    if M in (1, 2, 4, 8) and (K & 7) == 0:
+        y0 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
+        y1 = torch.empty((M, N), dtype=torch.bfloat16, device=x0.device)
+        op_bf16_linear_2x(
+            x0.contiguous(), x1.contiguous(),
+            w0.contiguous(), w1.contiguous(),
+            y0, y1,
+        )
+        return y0, y1
+    return bf16_linear(x0, w0), bf16_linear(x1, w1)
+
+
 def add2_bf16(
     a: torch.Tensor, b: torch.Tensor, *, d_active_m: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -454,11 +513,24 @@ def add3_bf16(
 
 
 def bf16_router_topk8(
-    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, route_scale: float = 8.0
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    route_scale: float = 8.0,
+    *,
+    d_active_m: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     T = int(x.shape[0])
     ids = torch.empty((T, 8), dtype=torch.int32, device=x.device)
     wts = torch.empty((T, 8), dtype=torch.float32, device=x.device)
+    if T > 16:
+        logits = (
+            torch.nn.functional.linear(x, weight)
+            if weight.dtype == torch.bfloat16
+            else torch.nn.functional.linear(x.float(), weight)
+        )
+        op_topk8_router(logits.contiguous(), bias.contiguous(), ids, wts, float(route_scale), d_active_m)
+        return ids, wts
     op_bf16_router_topk8(x.contiguous(), weight.contiguous(), bias.contiguous(), ids, wts, float(route_scale))
     return ids, wts
 

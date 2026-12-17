@@ -123,10 +123,15 @@ class PreparedDSparkContext:
         cos_buf = ang.cos().contiguous()
         sin_buf = ang.sin().contiguous()
 
+        d_active_m = (
+            metadata.live_counts[:1].to(torch.int32).contiguous()
+            if (auxiliary.shape[0] >= 256 and metadata.lengths.shape[0] == 1)
+            else None
+        )
         kv_layers = []
         for i, (lw, proj) in enumerate(zip(ds.layers, self.ctx_kv_ops, strict=True)):
             ctx_i = mix_features(auxiliary, ds.alpha[i], lw.dflare_norm, eps)
-            kv_layers.append(proj(ctx_i))
+            kv_layers.append(proj(ctx_i, d_active_m=d_active_m))
         kv_all = torch.cat(kv_layers, dim=-1).contiguous()
         op_fused_dflash_context_kv_write_packed_k4v8(
             kv_all,
@@ -197,6 +202,7 @@ class PreparedDSparkDraft:
             causal=False,
             window_left=max(0, dc.sliding_window - 1 - dc.block_size),
             sm_scale=1.0 / math.sqrt(dc.head_dim),
+            disable_split_kv=True,
         )
         self.attn_full = FA2SM87PagedAttention(
             num_qo_heads=dc.num_heads,
@@ -558,7 +564,7 @@ class PreparedDSparkRound:
         base_offset = torch.where(self.draft_generation[safe] == req.generation[safe], self.draft_offset[safe], 0)
         seed = req.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-        probabilities = torch.zeros((b, w - 1, V), dtype=torch.float32, device=device)
+        probabilities = torch.empty((b, w - 1, V), dtype=torch.float32, device=device)
         valid_draft = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
         sampled = torch.zeros_like(before)
 

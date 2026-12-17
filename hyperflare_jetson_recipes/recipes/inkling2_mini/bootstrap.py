@@ -50,6 +50,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
     PreparedMaintenance,
     PreparedResume,
     SingleTableBatchInputs,
+    _JetsonPreparedSampling,
 )
 from hyperflare_jetson_recipes.components.speculation import SpeculativeRngState
 
@@ -417,6 +418,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 gen = PreparedGeneration(
                     decoder, batch, completion, frame, sequence,
                     vocabulary=cfg.valid_vocabulary, device=device, session=session, logits_dtype=torch.float32,
+                    sampling_cls=_JetsonPreparedSampling,
                 )
                 if enabled:
                     ctx = PreparedDSparkContext(weights, pool, tokens=capacity, ptq1_ws=ptq1_ws, device=device)
@@ -440,6 +442,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     gen = PreparedGeneration(
                         decoder, batch, completion, frame, sequence,
                         vocabulary=cfg.valid_vocabulary, device=device, session=session, logits_dtype=torch.float32,
+                        sampling_cls=_JetsonPreparedSampling,
                     )
                     add(f"decode{capacity}", gen, "decode", capacity, 1, decode_inputs, enabled=False)
 
@@ -450,6 +453,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 resume = PreparedResume(
                     decoder, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, vocabulary=cfg.valid_vocabulary, device=device, session=session, logits_dtype=torch.float32,
+                    sampling_cls=_JetsonPreparedSampling,
                 )
                 add(f"resume{capacity}{suffix}", resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
 

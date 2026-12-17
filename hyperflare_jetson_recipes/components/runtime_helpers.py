@@ -422,13 +422,106 @@ class PreparedBatch:
         )
 
 
+
+@torch.compiler.allow_in_graph
+def sm87_filter_probabilities_out(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    row_states: torch.Tensor,
+    softmax_workspace: torch.Tensor,
+    output: torch.Tensor,
+    top_p_workspace: torch.Tensor,
+) -> None:
+    """Filter logits on <=16-SM GPUs (Orin Nano 8 SMs) via softmax -> top_k_renorm_probs -> top_p_renorm_probs."""
+    from flashinfer import sampling
+    from flashinfer.utils import device_support_pdl
+    from ignition.components.flashinfer_sampling import filter_probabilities_out
+
+    if (
+        logits.device.type == "cuda"
+        and torch.cuda.get_device_properties(logits.device).multi_processor_count <= 16
+    ):
+        module = sampling.get_sampling_module()
+        probabilities = module.softmax(
+            softmax_workspace, logits, None, 1.0, device_support_pdl(logits.device)
+        )
+        probabilities = module.top_k_renorm_probs(probabilities, top_k, 0, row_states, False)
+        torch.ops.flashinfer.top_p_renorm_probs_out(
+            probabilities, output, top_p, 0.0, True, top_p_workspace
+        )
+        return
+    filter_probabilities_out(
+        logits, top_k, top_p, row_states, softmax_workspace, output, top_p_workspace
+    )
+
+
+class _JetsonPreparedSampling(PreparedSampling):
+    """PreparedSampling using sm87_filter_probabilities_out on <=16-SM Jetson GPUs."""
+
+    def _filter_scores(self, scratch, *, local=False, row_inputs=None):
+        from ignition.components.sampling import _mask_min_p, sample_probabilities_out
+
+        def launch(operation):
+            if not local:
+                operation()
+                return
+            args = list(operation.args)
+            for index, name in operation.scratch_slots:
+                args[index] = scratch[name]
+            for index, name in getattr(operation, "row_slots", ()):
+                args[index] = row_inputs[name]
+            launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+
+        scores, maximum = scratch["scores"], scratch["maximum"]
+        probabilities = scratch["probabilities"]
+        torch.amax(scores, dim=-1, out=maximum)
+        launch(self._metadata)
+        launch(self._sanitize)
+        sm87_filter_probabilities_out(
+            scores,
+            scratch["packed_top_k"],
+            scratch["packed_top_p"],
+            scratch["flashinfer_top_k_row_states"],
+            scratch["flashinfer_softmax_workspace"],
+            probabilities,
+            scratch["flashinfer_top_p_workspace"],
+        )
+        torch.amax(probabilities, dim=-1, out=scratch["probability_maximum"])
+        launch_triton(
+            _mask_min_p,
+            self._min_p_kernel,
+            (
+                probabilities,
+                probabilities,
+                scratch["probability_maximum"],
+                scratch["packed_min_p"],
+                self.state.vocab_size,
+                1024,
+            ),
+            self._grid,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        torch.sum(probabilities, dim=-1, keepdim=True, out=scratch["probability_mass"])
+        launch(self._normalize)
+        sample_probabilities_out(
+            probabilities,
+            scratch["sampled_tokens"],
+            scratch["sample_valid"],
+            seed=scratch["packed_seed"],
+            offset=scratch["packed_offset"],
+            row_independent_rng=True,
+        )
+
+
 class PreparedGeneration:
-    def __init__(self, decoder, batch: PreparedBatch, completion, frame, sequence, *, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, decoder, batch: PreparedBatch, completion, frame, sequence, *, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16, sampling_cls=PreparedSampling):
         self.decoder = decoder
         self.batch = batch
         b, rows = batch.inputs, batch.rows
         logits_example = torch.zeros((rows, vocabulary), dtype=logits_dtype, device=device)
-        self.sampling = PreparedSampling(
+        self.sampling = sampling_cls(
             logits_example,
             batch.requests,
             b.row_slot_ids[:rows],
@@ -451,14 +544,14 @@ class PreparedGeneration:
 
 
 class PreparedResume:
-    def __init__(self, decoder, requests, pool, inputs: BatchInputs, completion, frame, sequence, *, rows: int, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16):
+    def __init__(self, decoder, requests, pool, inputs: BatchInputs, completion, frame, sequence, *, rows: int, vocabulary: int, device: torch.device, session, logits_dtype: torch.dtype = torch.bfloat16, sampling_cls=PreparedSampling):
         self.decoder = decoder
         self.requests = requests
         self.pool = pool
         self.inputs = inputs
         self.rows = rows
         logits_example = torch.zeros((rows, vocabulary), dtype=logits_dtype, device=device)
-        self.sampling = PreparedSampling(
+        self.sampling = sampling_cls(
             logits_example,
             requests,
             inputs.row_slot_ids[:rows],
