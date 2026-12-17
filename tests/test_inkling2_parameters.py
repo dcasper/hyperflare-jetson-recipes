@@ -65,6 +65,24 @@ def test_inkling2_parameters_moe_layout_and_imad_validation():
         _resolve_cli(["--moe-b4-m2-imad", "50"])
 
 
+def test_inkling2_parameters_adjust_rank_costs_for_chunks_128_384_512():
+    base_costs = RECIPE.ranks[1]
+    resolved_128 = _resolve_cli(["--prefill-chunk-size", "128"])
+    ctx_128 = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=resolved_128, defaults=RECIPE.parameters)
+    baseline_128 = resolved_128.adjust_rank_costs(base_costs, ctx_128)
+    assert baseline_128.state_row_bytes == base_costs.state_row_bytes
+    assert baseline_128.image_state_row_bytes == base_costs.image_state_row_bytes
+
+    for chunk, expected_graph_delta in ((128, 0), (384, 16 << 20), (512, 24 << 20)):
+        resolved = _resolve_cli(["--prefill-chunk-size", str(chunk)])
+        ctx = ParameterContext(recipe=RECIPE, checkpoint=RECIPE.checkpoints[0], root=resolved, defaults=RECIPE.parameters)
+        adjusted = resolved.adjust_rank_costs(base_costs, ctx)
+        expected_ring_delta = 40 * (chunk - 128) * 1600
+        assert adjusted.state_row_bytes == baseline_128.state_row_bytes + expected_ring_delta
+        assert adjusted.graph_bytes == baseline_128.graph_bytes + expected_graph_delta
+        assert adjusted.image_state_row_bytes == baseline_128.image_state_row_bytes + expected_ring_delta
+
+
 def test_inkling2_contract_prepare_vision_false_omits_vision_and_rejects_image_token():
     cfg = Inkling2MiniConfig(
         name="Inkling-2-Mini",

@@ -23,6 +23,9 @@
 #include <cmath>
 #include <vector>
 
+#include "inkling2_sm87_prefill_attn.cuh"
+#include "inkling2_sm87_fusions.cuh"
+
 namespace {
 
 constexpr int WARP_SIZE = 32;
@@ -2911,7 +2914,12 @@ __global__ void inkling2_softcap_fp32_kernel(
     const int row = blockIdx.y;
     if (col >= V_out || row >= M) return;
     const float x = __bfloat162float(src[(int64_t)row * V_in + col]);
-    dst[(int64_t)row * V_out + col] = cap * tanhf(x / cap);
+    const float z = __fdividef(x, cap);
+    const float az = fabsf(z);
+    // Avoid CUDA 13.2 --use_fast_math tanh.approx.f32 (~7.5e-6 * cap > 1e-4) while staying branchless.
+    const float e2 = exp2f(-2.8853900817779268f * az);
+    const float th = (az < 1e-4f) ? z : copysignf((1.0f - e2) / (1.0f + e2), z);
+    dst[(int64_t)row * V_out + col] = cap * th;
 }
 
 __launch_bounds__(256, 4)
@@ -3087,7 +3095,35 @@ __global__ void inkling2_sigmoid_gate_strided_bf16_kernel(
     out[i] = __float2bfloat16(xv / (1.0f + __expf(-gv)));
 }
 
-// Fused BF16 residual additions (exact FP32 accumulation -> BF16).
+__launch_bounds__(256, 4)
+__global__ void inkling2_sigmoid_gate_strided_bf16_vec8_kernel(
+    const uint4 * __restrict__ x,   // [T, W/8]
+    const uint4 * __restrict__ qg,  // [T, 2*W/8]
+    uint4 * __restrict__ out,       // [T, W/8]
+    const int vec_w,
+    const int32_t * __restrict__ d_active_m = nullptr
+) {
+    const int col = blockIdx.x * 256 + threadIdx.x;
+    if (col >= vec_w) return;
+    const int tok = blockIdx.y;
+    if (d_active_m != nullptr && tok >= d_active_m[0]) return;
+    const uint4 xv = x[(int64_t)tok * vec_w + col];
+    const uint4 gv = qg[(int64_t)tok * (2 * vec_w) + vec_w + col];
+    auto apply2 = [](const uint32_t xw, const uint32_t gw) -> uint32_t {
+        const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&xw));
+        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gw));
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(
+            xf.x / (1.0f + __expf(-gf.x)),
+            xf.y / (1.0f + __expf(-gf.y))
+        );
+        return *reinterpret_cast<const uint32_t *>(&b2);
+    };
+    out[(int64_t)tok * vec_w + col] = make_uint4(
+        apply2(xv.x, gv.x), apply2(xv.y, gv.y), apply2(xv.z, gv.z), apply2(xv.w, gv.w)
+    );
+}
+
+// Fused BF16 residual additions (exact FP32 accumulation -> BF16; uint4 vec8 + optional d_active_m).
 __launch_bounds__(256, 4)
 __global__ void inkling2_add2_bf16_kernel(
     const __nv_bfloat16 * __restrict__ a,
@@ -3101,6 +3137,30 @@ __global__ void inkling2_add2_bf16_kernel(
 }
 
 __launch_bounds__(256, 4)
+__global__ void inkling2_add2_bf16_vec8_kernel(
+    const uint4 * __restrict__ a,
+    const uint4 * __restrict__ b,
+    uint4 * __restrict__ out,
+    const int32_t * __restrict__ d_active_m,
+    const int T,
+    const int vec_w
+) {
+    const int lim_m = (d_active_m != nullptr) ? min(d_active_m[0], T) : T;
+    const int64_t lim = (int64_t)lim_m * vec_w;
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= lim) return;
+    const uint4 av = __ldg(a + i);
+    const uint4 bv = __ldg(b + i);
+    auto ap2 = [](uint32_t x, uint32_t y) -> uint32_t {
+        const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x));
+        const float2 fy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&y));
+        const __nv_bfloat162 r = __floats2bfloat162_rn(fx.x + fy.x, fx.y + fy.y);
+        return *reinterpret_cast<const uint32_t *>(&r);
+    };
+    out[i] = make_uint4(ap2(av.x, bv.x), ap2(av.y, bv.y), ap2(av.z, bv.z), ap2(av.w, bv.w));
+}
+
+__launch_bounds__(256, 4)
 __global__ void inkling2_add3_bf16_kernel(
     const __nv_bfloat16 * __restrict__ a,
     const __nv_bfloat16 * __restrict__ b,
@@ -3111,6 +3171,33 @@ __global__ void inkling2_add3_bf16_kernel(
     const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
     out[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]) + __bfloat162float(c[i]));
+}
+
+__launch_bounds__(256, 4)
+__global__ void inkling2_add3_bf16_vec8_kernel(
+    const uint4 * __restrict__ a,
+    const uint4 * __restrict__ b,
+    const uint4 * __restrict__ c,
+    uint4 * __restrict__ out,
+    const int32_t * __restrict__ d_active_m,
+    const int T,
+    const int vec_w
+) {
+    const int lim_m = (d_active_m != nullptr) ? min(d_active_m[0], T) : T;
+    const int64_t lim = (int64_t)lim_m * vec_w;
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i >= lim) return;
+    const uint4 av = __ldg(a + i);
+    const uint4 bv = __ldg(b + i);
+    const uint4 cv = __ldg(c + i);
+    auto ap3 = [](uint32_t x, uint32_t y, uint32_t z) -> uint32_t {
+        const float2 fx = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&x));
+        const float2 fy = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&y));
+        const float2 fz = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&z));
+        const __nv_bfloat162 r = __floats2bfloat162_rn(fx.x + fy.x + fz.x, fx.y + fy.y + fz.y);
+        return *reinterpret_cast<const uint32_t *>(&r);
+    };
+    out[i] = make_uint4(ap3(av.x, bv.x, cv.x), ap3(av.y, bv.y, cv.y), ap3(av.z, bv.z, cv.z), ap3(av.w, bv.w, cv.w));
 }
 
 // Multi-CTA float4/uint4-vectorized weight-shared router GEMV for T <= 8 (E = 128).
@@ -3345,33 +3432,6 @@ __global__ void inkling2_bf16_router_topk8_kernel(
     }
 }
 
-// Fused cross-pass probs: sigmoid(diff [T, H] @ queries_t [H, S]) in 1 kernel (zero SGEMM/sigmoid).
-__launch_bounds__(128, 8)
-__global__ void inkling2_cross_pass_probs_kernel(
-    const float * __restrict__ diff,       // [T, H]
-    const float * __restrict__ queries_t,  // [H, S]
-    float * __restrict__ probs,            // [T, S]
-    const int T,
-    const int H,
-    const int S
-) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int s = blockIdx.x * 4 + warp;
-    const int tok = blockIdx.y;
-    if (s >= S || tok >= T) return;
-
-    const float * dp = diff + (int64_t)tok * H;
-    float acc = 0.0f;
-    for (int k = lane; k < H; k += 32) {
-        acc += dp[k] * queries_t[(int64_t)k * S + s];
-    }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        probs[(int64_t)tok * S + s] = 1.0f / (1.0f + expf(-acc));
-    }
-}
-
 // Fast weight-sharing small-M BF16 linear (y = x @ w.T [+ bias]) for M = 1..8 (zero cuBLAS decode cubins).
 // Reads each 16B uint4 weight ONCE across all M tokens, and selects SUBW in {8, 16, 32} so small-K
 // matrices (e.g. K=64 controller forget_gain) have ZERO idle warp lanes!
@@ -3566,8 +3626,11 @@ void inkling2_residual_mix(
     torch::Tensor queries,
     std::vector<torch::Tensor> norms,
     std::vector<torch::Tensor> outs,
-    double eps
+    double eps,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
 ) {
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
     const int n_src = (int)sources.size();
     const int n_str = (int)outs.size();
     TORCH_CHECK(n_src >= 1 && n_src <= 9 && n_str >= 1 && n_str <= 3);
@@ -3591,7 +3654,32 @@ void inkling2_residual_mix(
     void * o1 = (n_str >= 2) ? outs[1].data_ptr() : nullptr;
     void * o2 = (n_str >= 3) ? outs[2].data_ptr() : nullptr;
 
+    if (T == 0) return;
+    if (has_add) {
+        TORCH_CHECK(addend_opt->is_cuda() && addend_opt->dtype() == torch::kBFloat16 && addend_opt->is_contiguous());
+    }
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+    if (H == 2304 && n_src >= 1 && n_src <= 9 && (n_str == 1 || n_str == 3)) {
+        inkling2_sm87::PtrArray9 ptrs2{};
+        for (int i = 0; i < n_src; ++i) ptrs2.p[i] = ptrs.p[i];
+        const size_t dyn_smem = (size_t)max(0, n_src - 1) * 288 * sizeof(uint4);
+#define LAUNCH_RM2(ADD, NORM, STR) \
+        inkling2_sm87::inkling2_residual_mix_h2304_v2_kernel<ADD, NORM, STR> \
+            <<<T, 288, dyn_smem, stream>>>(ptrs2, add_ptr, q_ptr, n0, n1, n2, o0, o1, o2, n_src, (float)eps, am)
+        if (n_str == 1) {
+            if (has_add && fuse_norm)       LAUNCH_RM2(true,  true,  1);
+            else if (has_add && !fuse_norm) LAUNCH_RM2(true,  false, 1);
+            else if (!has_add && fuse_norm) LAUNCH_RM2(false, true,  1);
+            else                            LAUNCH_RM2(false, false, 1);
+        } else {
+            if (has_add && fuse_norm)       LAUNCH_RM2(true,  true,  3);
+            else if (has_add && !fuse_norm) LAUNCH_RM2(true,  false, 3);
+            else if (!has_add && fuse_norm) LAUNCH_RM2(false, true,  3);
+            else                            LAUNCH_RM2(false, false, 3);
+        }
+#undef LAUNCH_RM2
+        return;
+    }
     if (has_add && fuse_norm) {
         inkling2_residual_mix_kernel<true, true, 16><<<T, 256, 0, stream>>>(ptrs, add_ptr, q_ptr, n0, n1, n2, o0, o1, o2, n_src, n_str, H, (float)eps);
     } else if (has_add && !fuse_norm) {
@@ -3620,10 +3708,25 @@ void inkling2_cross_pass_prepare(
 
 void inkling2_norm_cat_cross_pass(
     torch::Tensor hidden, torch::Tensor n0, torch::Tensor n1, torch::Tensor probs,
-    torch::Tensor out_cat, int64_t stream_idx, int64_t num_streams, double eps
+    torch::Tensor out_cat, int64_t stream_idx, int64_t num_streams, double eps,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
 ) {
     const int T = (int)hidden.size(0), H = (int)hidden.size(1);
+    if (T == 0) return;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+    if (H == 2304) {
+        inkling2_sm87::inkling2_norm_cat_cross_pass_h2304_v2_kernel<<<T, 288, 0, stream>>>(
+            hidden.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16 *>(n1.data_ptr()),
+            probs.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16 *>(out_cat.data_ptr()),
+            (int)stream_idx, (int)num_streams, (float)eps, am
+        );
+        return;
+    }
     inkling2_norm_cat_cross_pass_kernel<<<T, 256, 0, stream>>>(
         hidden.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
@@ -3637,10 +3740,27 @@ void inkling2_norm_cat_cross_pass(
 void inkling2_gate_mix_rmsnorm(
     torch::Tensor hidden, torch::Tensor n0, torch::Tensor n1, torch::Tensor probs,
     torch::Tensor forget_gain, torch::Tensor norm_w, torch::Tensor out,
-    int64_t stream_idx, int64_t num_streams, double eps
+    int64_t stream_idx, int64_t num_streams, double eps,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
 ) {
     const int T = (int)hidden.size(0), H = (int)hidden.size(1);
+    if (T == 0) return;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+    if (H == 2304) {
+        inkling2_sm87::inkling2_gate_mix_rmsnorm_h2304_v2_kernel<<<T, 288, 0, stream>>>(
+            hidden.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16 *>(n1.data_ptr()),
+            probs.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16 *>(forget_gain.data_ptr()),
+            norm_w.data_ptr<float>(),
+            reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+            (int)stream_idx, (int)num_streams, (float)eps, am
+        );
+        return;
+    }
     inkling2_gate_mix_rmsnorm_kernel<<<T, 256, 0, stream>>>(
         hidden.data_ptr<float>(),
         reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
@@ -3651,6 +3771,136 @@ void inkling2_gate_mix_rmsnorm(
         reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
         (int)stream_idx, (int)num_streams, H, (float)eps
     );
+}
+
+void inkling2_norm_cat_cross_pass_3x(
+    torch::Tensor hidden, torch::Tensor n0, torch::Tensor n1, torch::Tensor probs,
+    torch::Tensor out_q, torch::Tensor out_k, torch::Tensor out_v,
+    int64_t base_stream_idx, int64_t num_streams, double eps,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
+    const int T = (int)hidden.size(0);
+    TORCH_CHECK(hidden.size(1) == 2304);
+    if (T == 0) return;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    inkling2_sm87::inkling2_norm_cat_cross_pass_3x_h2304_kernel<<<T, 288, 0, stream>>>(
+        hidden.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(n1.data_ptr()),
+        probs.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16 *>(out_q.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(out_k.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(out_v.data_ptr()),
+        (int)base_stream_idx, (int)num_streams, (float)eps, am
+    );
+}
+
+void inkling2_gate_mix_rmsnorm_3x(
+    torch::Tensor hidden, torch::Tensor n0, torch::Tensor n1, torch::Tensor probs,
+    torch::Tensor fg_q, torch::Tensor fg_k, torch::Tensor fg_v,
+    torch::Tensor norm_w,
+    torch::Tensor out_q, torch::Tensor out_k, torch::Tensor out_v,
+    int64_t base_stream_idx, int64_t num_streams, double eps,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
+    const int T = (int)hidden.size(0);
+    TORCH_CHECK(hidden.size(1) == 2304);
+    if (T == 0) return;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    inkling2_sm87::inkling2_gate_mix_rmsnorm_3x_h2304_kernel<<<T, 288, 0, stream>>>(
+        hidden.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(n1.data_ptr()),
+        probs.data_ptr<float>(),
+        reinterpret_cast<const __nv_bfloat16 *>(fg_q.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(fg_k.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(fg_v.data_ptr()),
+        norm_w.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16 *>(out_q.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(out_k.data_ptr()),
+        reinterpret_cast<__nv_bfloat16 *>(out_v.data_ptr()),
+        (int)base_stream_idx, (int)num_streams, (float)eps, am
+    );
+}
+
+
+void inkling2_fused_sigmoid_gate_quantize_q8_32(
+    torch::Tensor x, torch::Tensor qg, torch::Tensor out_q8, bool round_bf16_inter
+) {
+    TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.is_contiguous());
+    TORCH_CHECK(qg.is_cuda() && qg.dtype() == torch::kBFloat16 && qg.is_contiguous());
+    const int64_t T = x.size(0);
+    const int64_t W = x.size(1);
+    TORCH_CHECK((W & 31) == 0 && qg.size(0) == T && qg.size(1) == 2 * W);
+    if (T == 0 || W == 0) return;
+    const int64_t nb32 = W >> 5;
+    const int64_t cpad = (T & 1) ? T : (T + 1);
+    TORCH_CHECK(out_q8.is_cuda() && out_q8.dtype() == torch::kUInt8 && out_q8.is_contiguous() && out_q8.numel() >= nb32 * cpad * 40);
+    const unsigned grid_y = (unsigned)(T < 65535 ? T : 65535);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const auto * xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());
+    const auto * qgp = reinterpret_cast<const __nv_bfloat16 *>(qg.data_ptr());
+    uint8_t * vy = out_q8.data_ptr<uint8_t>();
+    TORCH_CHECK(!round_bf16_inter, "round_bf16_inter=true is unsupported");
+    if (T <= 4) {
+        dim3 grid((unsigned)((nb32 + 7) / 8), grid_y);
+        inkling2_sm87::fused_sigmoid_gate_quantize_q8_32_kernel<8><<<grid, 32, 0, stream>>>(xp, qgp, vy, W, T);
+    } else {
+        dim3 grid((unsigned)((nb32 + 31) / 32), grid_y);
+        inkling2_sm87::fused_sigmoid_gate_quantize_q8_32_kernel<32><<<grid, 128, 0, stream>>>(xp, qgp, vy, W, T);
+    }
+}
+
+void inkling2_fused_gate_mix_rmsnorm_fwht128_q8_128(
+    torch::Tensor hidden, torch::Tensor n0, torch::Tensor n1, torch::Tensor probs,
+    torch::Tensor forget_gain, torch::Tensor norm_w,
+    c10::optional<torch::Tensor> signs_opt,
+    torch::Tensor out_bf16, torch::Tensor out_q8,
+    int64_t stream_idx, int64_t num_streams, double eps,
+    bool tc_layout, bool use_fwht,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
+    const int T = (int)hidden.size(0);
+    TORCH_CHECK(hidden.size(1) == 2304);
+    if (T == 0) return;
+    TORCH_CHECK(out_q8.is_cuda() && out_q8.dtype() == torch::kUInt8 && out_q8.is_contiguous() && out_q8.numel() >= (int64_t)T * 18 * 136);
+    const float * signs = (use_fwht && signs_opt.has_value() && signs_opt->defined())
+        ? signs_opt->contiguous().data_ptr<float>() : nullptr;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const float * hp = hidden.data_ptr<float>();
+    const auto * n0p = reinterpret_cast<const __nv_bfloat16 *>(n0.data_ptr());
+    const auto * n1p = reinterpret_cast<const __nv_bfloat16 *>(n1.data_ptr());
+    const float * pp = probs.data_ptr<float>();
+    const auto * fgp = reinterpret_cast<const __nv_bfloat16 *>(forget_gain.data_ptr());
+    const float * nwp = norm_w.data_ptr<float>();
+    auto * ob = reinterpret_cast<__nv_bfloat16 *>(out_bf16.data_ptr());
+    uint8_t * oq = out_q8.data_ptr<uint8_t>();
+    const int si = (int)stream_idx;
+    const int ns = (int)num_streams;
+    const float feps = (float)eps;
+    if (tc_layout) {
+        if (!use_fwht) {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, true, false, false><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, nullptr, ob, oq, si, ns, T, feps, am);
+        } else if (signs != nullptr) {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, true, true, true><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, signs, ob, oq, si, ns, T, feps, am);
+        } else {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, true, true, false><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, nullptr, ob, oq, si, ns, T, feps, am);
+        }
+    } else {
+        if (!use_fwht) {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, false, false, false><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, nullptr, ob, oq, si, ns, T, feps, am);
+        } else if (signs != nullptr) {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, false, true, true><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, signs, ob, oq, si, ns, T, feps, am);
+        } else {
+            inkling2_sm87::fused_gate_mix_rmsnorm_fwht128_q8_128_h2304_kernel<true, false, true, false><<<T, 576, 0, stream>>>(hp, n0p, n1p, pp, fgp, nwp, nullptr, ob, oq, si, ns, T, feps, am);
+        }
+    }
 }
 
 void inkling2_sconv_static(
@@ -4229,21 +4479,53 @@ void inkling2_qkv_prep_write_k4v8_fused(
     );
 }
 
-void inkling2_sigmoid_gate_strided_bf16(torch::Tensor x, torch::Tensor qg, torch::Tensor out) {
+void inkling2_sigmoid_gate_strided_bf16(
+    torch::Tensor x, torch::Tensor qg, torch::Tensor out,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
     const int T = (int)x.size(0);
     const int W = (int)x.size(1);
-    const int64_t n = (int64_t)T * W;
+    if (T == 0 || W == 0) return;
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    inkling2_sigmoid_gate_strided_bf16_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16 *>(qg.data_ptr()),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), T, W
-    );
+    if ((W & 7) == 0) {
+        const int vec_w = W >> 3;
+        dim3 grid((unsigned)((vec_w + 255) >> 8), (unsigned)T);
+        inkling2_sigmoid_gate_strided_bf16_vec8_kernel<<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(x.data_ptr()),
+            reinterpret_cast<const uint4 *>(qg.data_ptr()),
+            reinterpret_cast<uint4 *>(out.data_ptr()), vec_w, am
+        );
+    } else {
+        const int64_t n = (int64_t)T * W;
+        inkling2_sigmoid_gate_strided_bf16_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16 *>(qg.data_ptr()),
+            reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), T, W
+        );
+    }
 }
 
-void inkling2_add2_bf16(torch::Tensor a, torch::Tensor b, torch::Tensor out) {
+void inkling2_add2_bf16(
+    torch::Tensor a, torch::Tensor b, torch::Tensor out,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
     const int64_t n = a.numel();
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
+    if (a.dim() == 2 && (a.size(1) & 7) == 0 &&
+        (((uintptr_t)a.data_ptr() | (uintptr_t)b.data_ptr() | (uintptr_t)out.data_ptr()) & 15u) == 0u) {
+        const int T = (int)a.size(0), vec_w = (int)(a.size(1) >> 3);
+        const int64_t nv = (int64_t)T * vec_w;
+        inkling2_add2_bf16_vec8_kernel<<<(int)((nv + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(a.data_ptr()),
+            reinterpret_cast<const uint4 *>(b.data_ptr()),
+            reinterpret_cast<uint4 *>(out.data_ptr()), am, T, vec_w
+        );
+        return;
+    }
     inkling2_add2_bf16_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(a.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(b.data_ptr()),
@@ -4251,9 +4533,26 @@ void inkling2_add2_bf16(torch::Tensor a, torch::Tensor b, torch::Tensor out) {
     );
 }
 
-void inkling2_add3_bf16(torch::Tensor a, torch::Tensor b, torch::Tensor c, torch::Tensor out) {
+void inkling2_add3_bf16(
+    torch::Tensor a, torch::Tensor b, torch::Tensor c, torch::Tensor out,
+    c10::optional<torch::Tensor> d_active_m_opt = c10::nullopt
+) {
     const int64_t n = a.numel();
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int32_t * am = (d_active_m_opt.has_value() && d_active_m_opt->defined())
+        ? d_active_m_opt->data_ptr<int32_t>() : nullptr;
+    if (a.dim() == 2 && (a.size(1) & 7) == 0 &&
+        (((uintptr_t)a.data_ptr() | (uintptr_t)b.data_ptr() | (uintptr_t)c.data_ptr() | (uintptr_t)out.data_ptr()) & 15u) == 0u) {
+        const int T = (int)a.size(0), vec_w = (int)(a.size(1) >> 3);
+        const int64_t nv = (int64_t)T * vec_w;
+        inkling2_add3_bf16_vec8_kernel<<<(int)((nv + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4 *>(a.data_ptr()),
+            reinterpret_cast<const uint4 *>(b.data_ptr()),
+            reinterpret_cast<const uint4 *>(c.data_ptr()),
+            reinterpret_cast<uint4 *>(out.data_ptr()), am, T, vec_w
+        );
+        return;
+    }
     inkling2_add3_bf16_kernel<<<(int)((n + 255) / 256), 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(a.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(b.data_ptr()),
@@ -4327,9 +4626,25 @@ void inkling2_cross_pass_probs(torch::Tensor diff, torch::Tensor queries_t, torc
     const int T = (int)diff.size(0);
     const int H = (int)diff.size(1);
     const int S = (int)queries_t.size(1);
+    if (T == 0 || S == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    dim3 grid((unsigned)((S + 3) / 4), (unsigned)T);
-    inkling2_cross_pass_probs_kernel<<<grid, 128, 0, stream>>>(
+    const bool qt_aligned16 = (reinterpret_cast<uintptr_t>(queries_t.data_ptr()) & 15u) == 0;
+    if (T <= 8 && (S & 7) == 0 && (H & 3) == 0 && qt_aligned16) {
+        const unsigned grid_x = (unsigned)(S >> 3);
+        if (T <= 1) {
+            inkling2_sm87::inkling2_cross_pass_probs_small_t_fast_kernel<1><<<grid_x, 256, 0, stream>>>(
+                diff.data_ptr<float>(), queries_t.data_ptr<float>(), probs.data_ptr<float>(), T, H, S);
+        } else if (T <= 4) {
+            inkling2_sm87::inkling2_cross_pass_probs_small_t_fast_kernel<4><<<grid_x, 256, 0, stream>>>(
+                diff.data_ptr<float>(), queries_t.data_ptr<float>(), probs.data_ptr<float>(), T, H, S);
+        } else {
+            inkling2_sm87::inkling2_cross_pass_probs_small_t_fast_kernel<8><<<grid_x, 256, 0, stream>>>(
+                diff.data_ptr<float>(), queries_t.data_ptr<float>(), probs.data_ptr<float>(), T, H, S);
+        }
+        return;
+    }
+    dim3 grid((unsigned)((S + 15) / 16), (unsigned)((T + 15) / 16));
+    inkling2_sm87::inkling2_cross_pass_probs_v2_tiled_kernel<<<grid, 256, 0, stream>>>(
         diff.data_ptr<float>(), queries_t.data_ptr<float>(), probs.data_ptr<float>(), T, H, S
     );
 }
@@ -4431,10 +4746,13 @@ void inkling2_add_softcap_fp32(torch::Tensor a, torch::Tensor b, torch::Tensor o
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize_bf16_to_q4_0", &quantize_bf16_to_q4_0, "Exact BF16 -> Q4_0 packer (max_abs / 7.0)");
-    m.def("inkling2_residual_mix", &inkling2_residual_mix, "Block Attention Residual mixture + optional RMSNorm");
+    m.def("inkling2_residual_mix", &inkling2_residual_mix, "Block Attention Residual mixture + optional RMSNorm",
+          py::arg("sources"), py::arg("addend"), py::arg("queries"), py::arg("norms"), py::arg("outs"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
     m.def("inkling2_cross_pass_prepare", &inkling2_cross_pass_prepare, "Cross-pass source RMSNorm & diff");
-    m.def("inkling2_norm_cat_cross_pass", &inkling2_norm_cat_cross_pass, "Cross-pass message norm-cat");
-    m.def("inkling2_gate_mix_rmsnorm", &inkling2_gate_mix_rmsnorm, "Message gate mix + RMSNorm");
+    m.def("inkling2_norm_cat_cross_pass", &inkling2_norm_cat_cross_pass, "Cross-pass message norm-cat",
+          py::arg("hidden"), py::arg("n0"), py::arg("n1"), py::arg("probs"), py::arg("out_cat"), py::arg("stream_idx"), py::arg("num_streams"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
+    m.def("inkling2_gate_mix_rmsnorm", &inkling2_gate_mix_rmsnorm, "Message gate mix + RMSNorm",
+          py::arg("hidden"), py::arg("n0"), py::arg("n1"), py::arg("probs"), py::arg("forget_gain"), py::arg("norm_w"), py::arg("out"), py::arg("stream_idx"), py::arg("num_streams"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
     m.def("inkling2_sconv_static", &inkling2_sconv_static, "Causal k=4 static short conv");
     m.def("inkling2_sconv_dynamic", &inkling2_sconv_dynamic, "Causal k=4 dynamic short conv");
     m.def("inkling2_sconv_commit", &inkling2_sconv_commit, "Commit accepted tokens to k=4 short conv history");
@@ -4453,12 +4771,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("inkling2_cross_pass_probs", &inkling2_cross_pass_probs, "Fused cross-pass matmul + sigmoid");
     m.def("inkling2_bf16_linear_small_m", &inkling2_bf16_linear_small_m, "Small-M BF16 linear avoiding cuBLAS decode");
     m.def("inkling2_sigmoid_gate_bf16", &inkling2_sigmoid_gate_bf16, "Fused sigmoid head gate");
-    m.def("inkling2_sigmoid_gate_strided_bf16", &inkling2_sigmoid_gate_strided_bf16, "Strided fused sigmoid head gate");
-    m.def("inkling2_add2_bf16", &inkling2_add2_bf16, "Fused FP32-accum BF16 add2");
-    m.def("inkling2_add3_bf16", &inkling2_add3_bf16, "Fused FP32-accum BF16 add3");
+    m.def("inkling2_sigmoid_gate_strided_bf16", &inkling2_sigmoid_gate_strided_bf16, "Strided fused sigmoid head gate",
+          py::arg("x"), py::arg("qg"), py::arg("out"), py::arg("d_active_m") = c10::nullopt);
+    m.def("inkling2_add2_bf16", &inkling2_add2_bf16, "Fused FP32-accum BF16 add2", py::arg("a"), py::arg("b"), py::arg("out"), py::arg("d_active_m") = c10::nullopt);
+    m.def("inkling2_add3_bf16", &inkling2_add3_bf16, "Fused FP32-accum BF16 add3", py::arg("a"), py::arg("b"), py::arg("c"), py::arg("out"), py::arg("d_active_m") = c10::nullopt);
     m.def("inkling2_dspark_mix_features", &inkling2_dspark_mix_features, "Fused DSpark 4-tap feature mix + RMSNorm");
     m.def("inkling2_dspark_recurrent_gate", &inkling2_dspark_recurrent_gate, "Fused exact-BF16 DSpark recurrent gate");
     m.def("inkling2_add_softcap_fp32", &inkling2_add_softcap_fp32, "Fused BF16 add + FP32 tanh softcap");
     m.def("inkling2_softcap_fp32", &inkling2_softcap_fp32, "Logit softcapping BF16 -> FP32");
     m.def("inkling2_rmsnorm_bf16", &inkling2_rmsnorm_bf16, "FP32-weight RMSNorm on BF16");
+    m.def("inkling2_norm_cat_cross_pass_3x", &inkling2_norm_cat_cross_pass_3x, "Fused 3-stream local norm_cat_cross_pass",
+          py::arg("hidden"), py::arg("n0"), py::arg("n1"), py::arg("probs"), py::arg("out_q"), py::arg("out_k"), py::arg("out_v"), py::arg("base_stream_idx"), py::arg("num_streams"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
+    m.def("inkling2_gate_mix_rmsnorm_3x", &inkling2_gate_mix_rmsnorm_3x, "Fused 3-stream local gate_mix_rmsnorm",
+          py::arg("hidden"), py::arg("n0"), py::arg("n1"), py::arg("probs"), py::arg("fg_q"), py::arg("fg_k"), py::arg("fg_v"), py::arg("norm_w"), py::arg("out_q"), py::arg("out_k"), py::arg("out_v"), py::arg("base_stream_idx"), py::arg("num_streams"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
+    m.def("inkling2_fused_sigmoid_gate_quantize_q8_32", &inkling2_fused_sigmoid_gate_quantize_q8_32, "Fused strided sigmoid gate + Q8_32 quant");
+    m.def("inkling2_fused_gate_mix_rmsnorm_fwht128_q8_128", &inkling2_fused_gate_mix_rmsnorm_fwht128_q8_128, "Fused gate_mix + RMSNorm + FWHT-128 + Q8_128",
+          py::arg("hidden"), py::arg("n0"), py::arg("n1"), py::arg("probs"), py::arg("forget_gain"), py::arg("norm_w"), py::arg("signs"), py::arg("out_bf16"), py::arg("out_q8"), py::arg("stream_idx"), py::arg("num_streams"), py::arg("eps"), py::arg("tc_layout"), py::arg("use_fwht"), py::arg("d_active_m") = c10::nullopt);
 }

@@ -23,7 +23,7 @@ def test_all_native_sources_live_inside_package_and_match_package_data():
         if p.is_file()
     )
     cuda_files = [p for p in native_files if p.endswith((".cu", ".cuh"))]
-    assert len(cuda_files) == 22
+    assert len(cuda_files) == 24
     assert "csrc/fa2_sm87/NOTICE" in native_files
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

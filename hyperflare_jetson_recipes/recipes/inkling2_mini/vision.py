@@ -24,7 +24,7 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     _sync_default_stream_if_needed,
     quantize_bf16_to_q4_0_persistent,
 )
-from hyperflare_jetson_recipes.components.pq2_q8_linear import op_q4_0_dequant_bf16
+from hyperflare_jetson_recipes.components.pq2_q8_linear import op_q4_0_dequant_bf16, op_q4_0_hmma_bf16
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.vit_q2q4 import op_vit_bias_add_inplace_bf16
 
@@ -254,9 +254,12 @@ def _q4_mm_into(
     out: torch.Tensor,
     w_buf: torch.Tensor,
 ) -> None:
-    """Chunked Q4_0 dequant + cuBLAS BF16 GEMM directly into pre-allocated out (0 B dynamic alloc)."""
+    """Hybrid Q4_0 GEMM into pre-allocated out: native H1_BF16 HMMA for K<=3072, chunkBF16 cuBLAS for K>3072."""
     N = w.out_features
     K = w.in_features
+    if x.shape[0] >= 256 and K <= 3072:
+        op_q4_0_hmma_bf16(w.qs, w.scales, x.contiguous(), out, bias, K)
+        return
     nb32 = K // 32
     chunk_rows = max(64, (w_buf.numel() // K) & ~63)
     if chunk_rows >= N:

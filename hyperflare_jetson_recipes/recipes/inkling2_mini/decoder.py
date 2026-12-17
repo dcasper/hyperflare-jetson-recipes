@@ -18,13 +18,17 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import (
     op_attn_verify_k4v8,
     op_cross_pass_prepare,
     op_cross_pass_probs,
+    op_fused_gate_mix_rmsnorm_fwht128_q8_128,
+    op_fused_sigmoid_gate_quantize_q8_32,
+    op_sigmoid_gate_strided_bf16,
     op_gate_mix_rmsnorm,
+    op_gate_mix_rmsnorm_3x,
     op_norm_cat_cross_pass,
+    op_norm_cat_cross_pass_3x,
     op_qkv_prep_write_k4v8_fused,
     op_sconv_commit_batched,
     op_sconv_dynamic,
     op_sconv_static,
-    op_sigmoid_gate_strided_bf16,
     op_softcap_fp32,
     residual_mix,
     rmsnorm_bf16,
@@ -37,7 +41,7 @@ from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     q8_32_bytes,
 )
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
-from hyperflare_jetson_recipes.components.ptq1_0_moe import PTQ1MoE
+from hyperflare_jetson_recipes.components.ptq1_0_moe import PTQ1MoE, q8_128_moe_bytes
 
 from .config import Inkling2MiniConfig
 from .pool import ContinuationPool
@@ -56,10 +60,10 @@ class _PreparedPhysicalLayer:
     ):
         self.w = lw
         self.cfg = cfg
-        self.wq_gate = Q4Linear(lw.wq_gate.qs, lw.wq_gate.scales, lw.wq_gate.out_features, lw.wq_gate.in_features, workspace=ws)
-        self.wk_dv = Q4Linear(lw.wk_dv.qs, lw.wk_dv.scales, lw.wk_dv.out_features, lw.wk_dv.in_features, workspace=ws)
-        self.wv_dv = Q4Linear(lw.wv_dv.qs, lw.wv_dv.scales, lw.wv_dv.out_features, lw.wv_dv.in_features, workspace=ws)
-        self.wo_ud = Q4Linear(lw.wo_ud.qs, lw.wo_ud.scales, lw.wo_ud.out_features, lw.wo_ud.in_features, workspace=ws)
+        self.wq_gate = Q4Linear(lw.wq_gate.qs, lw.wq_gate.scales, lw.wq_gate.out_features, lw.wq_gate.in_features, workspace=ws, use_hmma_prefill=True)
+        self.wk_dv = Q4Linear(lw.wk_dv.qs, lw.wk_dv.scales, lw.wk_dv.out_features, lw.wk_dv.in_features, workspace=ws, use_hmma_prefill=True)
+        self.wv_dv = Q4Linear(lw.wv_dv.qs, lw.wv_dv.scales, lw.wv_dv.out_features, lw.wv_dv.in_features, workspace=ws, use_hmma_prefill=True)
+        self.wo_ud = Q4Linear(lw.wo_ud.qs, lw.wo_ud.scales, lw.wo_ud.out_features, lw.wo_ud.in_features, workspace=ws, use_hmma_prefill=True)
         self.moe = PTQ1MoE(
             lw.w13_weight,
             lw.w2_weight,
@@ -107,6 +111,7 @@ class PreparedInkling2MiniDecoder:
         self.num_decode_splits = num_decode_splits
         self.capture_target_layers = tuple(int(i) for i in capture_target_layers)
         self.capture_tap_set = frozenset(self.capture_target_layers)
+        self._tap_index = {int(v): idx for idx, v in enumerate(self.capture_target_layers)}
         self.last_auxiliary: torch.Tensor | None = None
         self.vision_state = vision_state
 
@@ -117,6 +122,7 @@ class PreparedInkling2MiniDecoder:
             weights.unembed.out_features,
             weights.unembed.in_features,
             workspace=ptq1_ws,
+            use_hmma_prefill=True,
         )
         self.num_cross_pass_streams = 4 * (self.config.loop.core_end - self.config.loop.core_start)
         self.qk_scale = self.config.head_dim ** -0.5
@@ -153,6 +159,7 @@ class PreparedInkling2MiniDecoder:
         cat = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=hidden_fp32.device)
         op_norm_cat_cross_pass(hidden_fp32, n0, n1, probs, cat, stream_idx, self.num_cross_pass_streams, self.config.rms_norm_eps)
         fg = bf16_linear(bf16_linear(cat, ctrl.down), ctrl.forget_gain)
+        del cat
         out = torch.empty((T, H), dtype=torch.bfloat16, device=hidden_fp32.device)
         op_gate_mix_rmsnorm(
             hidden_fp32, n0, n1, probs, fg, norm_w, out,
@@ -200,7 +207,11 @@ class PreparedInkling2MiniDecoder:
         prelude_blocks: tuple[torch.Tensor, ...] = ()
         prelude_partial: torch.Tensor | None = None
         cross_pass: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        taps: list[torch.Tensor] = []
+        auxiliary = (
+            torch.empty((T, len(self.capture_target_layers), H), dtype=torch.bfloat16, device=self.device)
+            if self.capture_target_layers
+            else None
+        )
         sconv_records: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
         partial_o = (
@@ -245,8 +256,10 @@ class PreparedInkling2MiniDecoder:
                 prelude_blocks = ()
                 prelude_partial = None
 
-            if visit in self.capture_tap_set:
-                taps.append(partial)
+            tap_idx = self._tap_index.get(visit)
+            if tap_idx is not None:
+                assert auxiliary is not None
+                auxiliary[:, tap_idx].copy_(partial)
 
             pl = self.physical_layers[phys]
             lw = pl.w
@@ -274,10 +287,21 @@ class PreparedInkling2MiniDecoder:
                 if local:
                     h0 = dests[0]
                     nw0 = lw.input_norms[0]
-                    q_in = self._apply_message_gate(h0, ctrl.q, nw0, n0, n1, probs, base_s + 0)
-                    k_in = self._apply_message_gate(h0, ctrl.k, nw0, n0, n1, probs, base_s + 1)
-                    v_in = self._apply_message_gate(h0, ctrl.v, nw0, n0, n1, probs, base_s + 2)
-                    del h0
+                    cat_q = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
+                    cat_k = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
+                    cat_v = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
+                    op_norm_cat_cross_pass_3x(h0, n0, n1, probs, cat_q, cat_k, cat_v, base_s, self.num_cross_pass_streams, eps)
+                    fg_q = bf16_linear(bf16_linear(cat_q, ctrl.q.down), ctrl.q.forget_gain)
+                    del cat_q
+                    fg_k = bf16_linear(bf16_linear(cat_k, ctrl.k.down), ctrl.k.forget_gain)
+                    del cat_k
+                    fg_v = bf16_linear(bf16_linear(cat_v, ctrl.v.down), ctrl.v.forget_gain)
+                    del cat_v
+                    q_in = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                    k_in = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                    v_in = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                    op_gate_mix_rmsnorm_3x(h0, n0, n1, probs, fg_q, fg_k, fg_v, nw0, q_in, k_in, v_in, base_s, self.num_cross_pass_streams, eps)
+                    del h0, fg_q, fg_k, fg_v
                 else:
                     q_in = self._apply_message_gate(dests[0], ctrl.q, lw.input_norms[0], n0, n1, probs, base_s + 0)
                     k_in = self._apply_message_gate(dests[1], ctrl.k, lw.input_norms[1], n0, n1, probs, base_s + 1)
@@ -285,9 +309,9 @@ class PreparedInkling2MiniDecoder:
                 del dests, n0, n1, probs
                 shared_qkv = False
 
-            # 2. QKV + Gate + Rel + Sink projections
+            # 2. QKV + Gate + Rel + Sink projections (M>=256 uses shape-adaptive BF16 HMMA)
             q_width = Hq * D
-            if T <= 16 and shared_qkv:
+            if shared_qkv and T < 256:
                 q8_shared = torch.empty((q8_32_bytes(T, H),), dtype=torch.uint8, device=self.device)
                 op_quantize_q8_32_q4_bf16(q_in.contiguous(), q8_shared)
                 qg = pl.wq_gate(q_in, pre_q8=q8_shared)
@@ -325,6 +349,8 @@ class PreparedInkling2MiniDecoder:
                     state_rows_i32, starts_i32, lengths_i32, cu_q_i32, v_conv, Hkv, D, commit_sconv,
                 )
                 del k_dw, v_dw
+            if commit_sconv:
+                del k_proj, v_proj
 
             # 4. Single-launch fused Q(strided from qg)/Rel clip+logscale & K4_int4 + FP8-V write
             k_cache, ksf_cache, v_cache, ring_len = self.pool.kv_caches(visit)
@@ -375,41 +401,63 @@ class PreparedInkling2MiniDecoder:
                 )
             del q_ready, rel_ready, sinks, wr_sink_out
 
-            # 6. Strided sigmoid head gate -> wo_ud (Q4_0) -> post-attention sconv
-            attn_gated = torch.empty((T, q_width), dtype=torch.bfloat16, device=self.device)
-            op_sigmoid_gate_strided_bf16(attn_out.view(T, q_width), qg, attn_gated)
-            del attn_out, qg
-            attn_raw = pl.wo_ud(attn_gated)
-            del attn_gated
+            # 6. Strided sigmoid head gate -> wo_ud (BF16 HMMA for T>=256, fused Q8_32 for T<256)
+            if T >= 256:
+                gated = torch.empty((T, q_width), dtype=torch.bfloat16, device=self.device)
+                op_sigmoid_gate_strided_bf16(attn_out.view(T, q_width), qg, gated)
+                del attn_out, qg
+                attn_raw = pl.wo_ud(gated)
+                del gated
+            else:
+                q8_wo = torch.empty((q8_32_bytes(T, q_width),), dtype=torch.uint8, device=self.device)
+                op_fused_sigmoid_gate_quantize_q8_32(attn_out.view(T, q_width), qg, q8_wo, False)
+                del attn_out, qg
+                attn_raw = pl.wo_ud(None, pre_q8=q8_wo, num_rows=T)
+                del q8_wo
             attn_hist, mlp_hist = self.pool.out_sconv_histories(visit)
             attn = torch.empty_like(attn_raw)
             op_sconv_static(attn_raw, lw.attn_sconv, attn_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, attn, commit_sconv)
+            if commit_sconv:
+                del attn_raw
 
-            # 7. MLP input (AttnRes + optional cross-pass MessageGate + RMSNorm)
+            # 7. MLP input (AttnRes + optional cross-pass MessageGate + fused FWHT128+Q8_128)
             is_boundary = (phys % cfg.residual_block) == 0
             mlp_sources = [*blocks, partial, attn] if is_boundary else [*blocks, partial]
             mlp_addend = None if is_boundary else attn
             if not use_cp:
                 mlp_in = residual_mix(mlp_sources, lw.mlp_query, norms=[lw.mlp_norm], addend=mlp_addend, eps=eps)[0]
+                mlp_q8_in = None
             else:
                 assert cross_pass is not None and lw.controllers is not None
                 n0, n1, probs = cross_pass
                 mlp_dest = residual_mix(mlp_sources, lw.mlp_query, norms=None, addend=mlp_addend, eps=eps)[0]
                 base_s = 4 * (phys - cfg.loop.core_start)
-                mlp_in = self._apply_message_gate(mlp_dest, lw.controllers.mlp, lw.mlp_norm, n0, n1, probs, base_s + 3)
-                del mlp_dest, n0, n1, probs
+                cat_mlp = torch.empty((T, 2 * H), dtype=torch.bfloat16, device=self.device)
+                op_norm_cat_cross_pass(mlp_dest, n0, n1, probs, cat_mlp, base_s + 3, self.num_cross_pass_streams, eps)
+                fg_mlp = bf16_linear(bf16_linear(cat_mlp, lw.controllers.mlp.down), lw.controllers.mlp.forget_gain)
+                del cat_mlp
+                mlp_in = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
+                mlp_q8_in = torch.empty((q8_128_moe_bytes(T, H),), dtype=torch.uint8, device=self.device)
+                op_fused_gate_mix_rmsnorm_fwht128_q8_128(
+                    mlp_dest, n0, n1, probs, fg_mlp, lw.mlp_norm,
+                    pl.moe.signs_in, mlp_in, mlp_q8_in,
+                    base_s + 3, self.num_cross_pass_streams, eps,
+                    T > 8, pl.moe.use_fwht128,
+                )
+                del mlp_dest, fg_mlp, n0, n1, probs
             del mlp_sources, mlp_addend
 
             # 8. Fused BF16 Top-8 router -> native packed PTQ1_0 + FWHT-128 MoE -> post-MLP sconv
             topk_ids, topk_weights = bf16_router_topk8(mlp_in, lw.router_w, lw.router_bias, route_scale=cfg.route_scale)
-            mlp_raw = pl.moe(mlp_in, topk_ids, topk_weights)
-            del mlp_in, topk_ids, topk_weights
+            mlp_raw = pl.moe(mlp_in, topk_ids, topk_weights, pre_q8_in=mlp_q8_in)
+            del mlp_in, mlp_q8_in, topk_ids, topk_weights
             mlp = torch.empty_like(mlp_raw)
             op_sconv_static(mlp_raw, lw.mlp_sconv, mlp_hist, state_rows_i32, starts_i32, lengths_i32, cu_q_i32, mlp, commit_sconv)
 
             if not commit_sconv:
                 sconv_records.append((k_proj, v_proj, attn_raw, mlp_raw))
-            del k_proj, v_proj, attn_raw, mlp_raw
+                del k_proj, v_proj, attn_raw
+            del mlp_raw
 
             # 9. Residual block state update (fused FP32-accum BF16 add)
             if is_boundary:
@@ -423,10 +471,10 @@ class PreparedInkling2MiniDecoder:
         # Final AttnRes output mix + final RMSNorm -> gather sampled positions -> softcapped FP32 logits
         normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps)[0]
         del blocks, partial
-        if len(cfg.visits) in self.capture_tap_set:
-            taps.append(normalized)
-        auxiliary = torch.stack(taps, dim=1) if taps else None
-        del taps
+        final_tap_idx = self._tap_index.get(len(cfg.visits))
+        if final_tap_idx is not None:
+            assert auxiliary is not None
+            auxiliary[:, final_tap_idx].copy_(normalized)
         self.last_auxiliary = auxiliary
         sampled_hidden = normalized[m.sample_indices].contiguous()
         del normalized

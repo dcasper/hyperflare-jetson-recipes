@@ -96,7 +96,7 @@ class PreparedDSparkContext:
         )
         self.inv_freq = persistent_copy(inv_freq)
         self.ctx_kv_ops = tuple(
-            Q4Linear(lw.context_kv.qs, lw.context_kv.scales, lw.context_kv.out_features, lw.context_kv.in_features, workspace=ptq1_ws)
+            Q4Linear(lw.context_kv.qs, lw.context_kv.scales, lw.context_kv.out_features, lw.context_kv.in_features, workspace=ptq1_ws, use_hmma_prefill=True)
             for lw in self.ds_weights.layers
         )
 
@@ -218,14 +218,14 @@ class PreparedDSparkDraft:
             {
                 "w": lw,
                 "is_swa": (lw.index in dc.local_layers),
-                "qkv": Q4Linear(lw.qkv.qs, lw.qkv.scales, lw.qkv.out_features, lw.qkv.in_features, workspace=ptq1_ws),
-                "o_proj": Q4Linear(lw.o_proj.qs, lw.o_proj.scales, lw.o_proj.out_features, lw.o_proj.in_features, workspace=ptq1_ws),
+                "qkv": Q4Linear(lw.qkv.qs, lw.qkv.scales, lw.qkv.out_features, lw.qkv.in_features, workspace=ptq1_ws, use_hmma_prefill=True),
+                "o_proj": Q4Linear(lw.o_proj.qs, lw.o_proj.scales, lw.o_proj.out_features, lw.o_proj.in_features, workspace=ptq1_ws, use_hmma_prefill=True),
                 "mlp_swiglu": Q4SwiGLU(
                     lw.mlp_up_gate.qs, lw.mlp_up_gate.scales,
                     lw.mlp_up_gate.out_features // 2, lw.mlp_up_gate.in_features,
                     workspace=ptq1_ws,
                 ),
-                "mlp_down": Q4Linear(lw.mlp_down.qs, lw.mlp_down.scales, lw.mlp_down.out_features, lw.mlp_down.in_features, workspace=ptq1_ws),
+                "mlp_down": Q4Linear(lw.mlp_down.qs, lw.mlp_down.scales, lw.mlp_down.out_features, lw.mlp_down.in_features, workspace=ptq1_ws, use_hmma_prefill=True),
             }
             for lw in self.ds_weights.layers
         )
@@ -233,6 +233,7 @@ class PreparedDSparkDraft:
             weights.unembed.qs, weights.unembed.scales,
             weights.unembed.out_features, weights.unembed.in_features,
             workspace=ptq1_ws,
+            use_hmma_prefill=True,
         )
         rec = self.ds_weights.recurrent
         self.folded_head = Q4Linear(
@@ -240,6 +241,7 @@ class PreparedDSparkDraft:
             rec.folded_head.out_features, rec.folded_head.in_features,
             workspace=ptq1_ws,
             bias=rec.folded_bias,
+            use_hmma_prefill=True,
         )
 
     def __call__(self, metadata: Metadata) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

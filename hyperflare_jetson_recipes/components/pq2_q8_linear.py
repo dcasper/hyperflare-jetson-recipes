@@ -188,6 +188,31 @@ def op_q4_0_mmvq_swiglu_packed_bf16(
     _pq2_q8_ext().q4_0_mmvq_swiglu_packed_bf16(up_gate_qs, up_gate_scales, q8, out, K)
 
 
+@torch.library.custom_op("bonsai9b::q4_0_tc_gemm_bf16", mutates_args=("out",))
+def op_q4_0_tc_gemm_bf16(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    q8: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    K: int,
+) -> None:
+    _pq2_q8_ext().q4_0_tc_gemm_bf16(qs, scales, q8, out, bias, K)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hmma_bf16", mutates_args=("out",))
+def op_q4_0_hmma_bf16(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    x: torch.Tensor,
+    out: torch.Tensor,
+    bias: torch.Tensor | None,
+    K: int,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _pq2_q8_ext().q4_0_hmma_bf16(qs, scales, x, out, bias, K, d_active_m)
+
+
 @torch.library.custom_op("bonsai9b::q4_0_dequant_bf16", mutates_args=("out",))
 def op_q4_0_dequant_bf16(qs: torch.Tensor, scales: torch.Tensor, out: torch.Tensor) -> None:
     _pq2_q8_ext().q4_0_dequant_bf16(qs, scales, out)
@@ -569,7 +594,7 @@ class Q8SwiGLU:
 
 
 class Q4Linear:
-    """Aligned Q4_0 linear: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS for M>16."""
+    """Aligned Q4_0 linear: MMVQ/INT8-TC for M<=16, chunked dequant+cuBLAS (or opt-in HMMA/TC) for M>16."""
 
     def __init__(
         self,
@@ -580,6 +605,7 @@ class Q4Linear:
         *,
         workspace: PTQ1Workspace,
         bias: torch.Tensor | None = None,
+        use_hmma_prefill: bool = False,
     ):
         self.qs = qs
         self.scales = scales
@@ -587,33 +613,86 @@ class Q4Linear:
         self.in_features = in_features
         self.workspace = workspace
         self.bias = bias
+        self.use_hmma_prefill = bool(use_hmma_prefill)
 
-    def __call__(self, x: torch.Tensor, *, pre_q8: torch.Tensor | None = None) -> torch.Tensor:
-        M = x.shape[0]
+    def __call__(
+        self,
+        x: torch.Tensor | None,
+        *,
+        pre_q8: torch.Tensor | None = None,
+        pre_q8_tc: torch.Tensor | None = None,
+        num_rows: int | None = None,
+        d_active_m: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q8 = pre_q8 if pre_q8 is not None else pre_q8_tc
+        if x is None:
+            assert q8 is not None and num_rows is not None, "num_rows and pre_q8/pre_q8_tc are required when x is None"
+        M = int(num_rows) if num_rows is not None else int(x.shape[0])
+        device = q8.device if q8 is not None else x.device
         K = self.in_features
         N = self.out_features
-        if M <= 16:
-            out = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
-            q8 = pre_q8
+        if self.use_hmma_prefill:
+            if q8 is None and M >= 256 and K <= 3072:
+                assert x is not None
+                out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+                op_q4_0_hmma_bf16(self.qs, self.scales, x.contiguous(), out, self.bias, K, d_active_m)
+                return out
+            if M >= 1024 and q8 is None:
+                assert x is not None
+                max_elems = self.workspace.max_dequant_elems
+                chunk_rows = max(64, (max_elems // K) & ~63)
+                nb32 = K // 32
+                w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=device)
+                out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+                for start in range(0, N, chunk_rows):
+                    end = min(start + chunk_rows, N)
+                    rows = end - start
+                    w_view = w_bf16[:rows]
+                    op_q4_0_dequant_bf16(
+                        self.qs[start * nb32 * 4 : end * nb32 * 4],
+                        self.scales[start * nb32 : end * nb32],
+                        w_view,
+                    )
+                    torch.mm(x, w_view.t(), out=out[:, start:end])
+                if self.bias is not None:
+                    op_vit_bias_add_inplace_bf16(out, self.bias)
+                return out
             if q8 is None:
-                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=x.device)
+                assert x is not None
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=device)
                 op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+            if M <= 16:
+                op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
+                if self.bias is not None:
+                    out = out + self.bias
+                return out
+            op_q4_0_tc_gemm_bf16(self.qs, self.scales, q8, out, self.bias, K)
+            return out
+
+        if M <= 16:
+            if q8 is None:
+                assert x is not None
+                q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=device)
+                op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
+            out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
             op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
             if self.bias is not None:
                 out = out + self.bias
             return out
 
+        assert x is not None
         max_elems = self.workspace.max_dequant_elems
         chunk_rows = max(64, (max_elems // K) & ~63)
         if chunk_rows >= N:
-            w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+            w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=device)
             op_q4_0_dequant_bf16(self.qs, self.scales, w_bf16)
             out = torch.mm(x, w_bf16.t())
             if self.bias is not None:
                 op_vit_bias_add_inplace_bf16(out, self.bias)
             return out
         nb32 = K // 32
-        w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=x.device)
+        w_bf16 = torch.empty((min(chunk_rows, N), K), dtype=torch.bfloat16, device=device)
         chunks = []
         for start in range(0, N, chunk_rows):
             end = min(start + chunk_rows, N)
@@ -625,6 +704,7 @@ class Q4Linear:
         if self.bias is not None:
             out.add_(self.bias)
         return out
+
 
 
 class Q4SwiGLU:

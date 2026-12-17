@@ -19,6 +19,7 @@ def _inkling2_ext():
     return load_cpp_extension(
         name="hyperflare_inkling2_sm87_cuda",
         sources=[str(src)],
+        extra_include_paths=[str(src.parent)],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
         verbose=False,
     )
@@ -55,8 +56,9 @@ def op_residual_mix(
     norms: list[torch.Tensor],
     outs: list[torch.Tensor],
     eps: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _inkling2_ext().inkling2_residual_mix(sources, addend, queries, norms, outs, eps)
+    _inkling2_ext().inkling2_residual_mix(sources, addend, queries, norms, outs, eps, d_active_m)
 
 
 @torch.library.custom_op("inkling2::cross_pass_prepare", mutates_args=("n0", "n1", "diff"))
@@ -71,8 +73,9 @@ def op_cross_pass_prepare(
 def op_norm_cat_cross_pass(
     hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
     out_cat: torch.Tensor, stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
-    _inkling2_ext().inkling2_norm_cat_cross_pass(hidden, n0, n1, probs, out_cat, stream_idx, num_streams, eps)
+    _inkling2_ext().inkling2_norm_cat_cross_pass(hidden, n0, n1, probs, out_cat, stream_idx, num_streams, eps, d_active_m)
 
 
 @torch.library.custom_op("inkling2::gate_mix_rmsnorm", mutates_args=("out",))
@@ -80,9 +83,56 @@ def op_gate_mix_rmsnorm(
     hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
     forget_gain: torch.Tensor, norm_w: torch.Tensor, out: torch.Tensor,
     stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
 ) -> None:
     _inkling2_ext().inkling2_gate_mix_rmsnorm(
-        hidden, n0, n1, probs, forget_gain, norm_w, out, stream_idx, num_streams, eps,
+        hidden, n0, n1, probs, forget_gain, norm_w, out, stream_idx, num_streams, eps, d_active_m,
+    )
+
+
+@torch.library.custom_op("inkling2::norm_cat_cross_pass_3x", mutates_args=("out_q", "out_k", "out_v"))
+def op_norm_cat_cross_pass_3x(
+    hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
+    out_q: torch.Tensor, out_k: torch.Tensor, out_v: torch.Tensor,
+    base_stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_norm_cat_cross_pass_3x(
+        hidden, n0, n1, probs, out_q, out_k, out_v, base_stream_idx, num_streams, eps, d_active_m
+    )
+
+
+@torch.library.custom_op("inkling2::gate_mix_rmsnorm_3x", mutates_args=("out_q", "out_k", "out_v"))
+def op_gate_mix_rmsnorm_3x(
+    hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
+    fg_q: torch.Tensor, fg_k: torch.Tensor, fg_v: torch.Tensor, norm_w: torch.Tensor,
+    out_q: torch.Tensor, out_k: torch.Tensor, out_v: torch.Tensor,
+    base_stream_idx: int, num_streams: int, eps: float,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_gate_mix_rmsnorm_3x(
+        hidden, n0, n1, probs, fg_q, fg_k, fg_v, norm_w, out_q, out_k, out_v, base_stream_idx, num_streams, eps, d_active_m
+    )
+
+
+@torch.library.custom_op("inkling2::fused_sigmoid_gate_quantize_q8_32", mutates_args=("out_q8",))
+def op_fused_sigmoid_gate_quantize_q8_32(
+    x: torch.Tensor, qg: torch.Tensor, out_q8: torch.Tensor, round_bf16_inter: bool = False,
+) -> None:
+    _inkling2_ext().inkling2_fused_sigmoid_gate_quantize_q8_32(x, qg, out_q8, round_bf16_inter)
+
+
+@torch.library.custom_op("inkling2::fused_gate_mix_rmsnorm_fwht128_q8_128", mutates_args=("out_bf16", "out_q8"))
+def op_fused_gate_mix_rmsnorm_fwht128_q8_128(
+    hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
+    forget_gain: torch.Tensor, norm_w: torch.Tensor, signs: torch.Tensor | None,
+    out_bf16: torch.Tensor, out_q8: torch.Tensor,
+    stream_idx: int, num_streams: int, eps: float, tc_layout: bool, use_fwht: bool,
+    d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_fused_gate_mix_rmsnorm_fwht128_q8_128(
+        hidden, n0, n1, probs, forget_gain, norm_w, signs, out_bf16, out_q8,
+        stream_idx, num_streams, eps, tc_layout, use_fwht, d_active_m
     )
 
 
@@ -310,18 +360,24 @@ def op_qkv_prep_write_k4v8_fused(
 
 
 @torch.library.custom_op("inkling2::sigmoid_gate_strided_bf16", mutates_args=("out",))
-def op_sigmoid_gate_strided_bf16(x: torch.Tensor, qg: torch.Tensor, out: torch.Tensor) -> None:
-    _inkling2_ext().inkling2_sigmoid_gate_strided_bf16(x, qg, out)
+def op_sigmoid_gate_strided_bf16(
+    x: torch.Tensor, qg: torch.Tensor, out: torch.Tensor, d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_sigmoid_gate_strided_bf16(x, qg, out, d_active_m)
 
 
 @torch.library.custom_op("inkling2::add2_bf16", mutates_args=("out",))
-def op_add2_bf16(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
-    _inkling2_ext().inkling2_add2_bf16(a, b, out)
+def op_add2_bf16(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_add2_bf16(a, b, out, d_active_m)
 
 
 @torch.library.custom_op("inkling2::add3_bf16", mutates_args=("out",))
-def op_add3_bf16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor) -> None:
-    _inkling2_ext().inkling2_add3_bf16(a, b, c, out)
+def op_add3_bf16(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, out: torch.Tensor, d_active_m: torch.Tensor | None = None,
+) -> None:
+    _inkling2_ext().inkling2_add3_bf16(a, b, c, out, d_active_m)
 
 
 @torch.library.custom_op("inkling2::bf16_router_topk8", mutates_args=("topk_ids", "topk_weights"))
@@ -381,15 +437,19 @@ def bf16_linear(
     return y
 
 
-def add2_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def add2_bf16(
+    a: torch.Tensor, b: torch.Tensor, *, d_active_m: torch.Tensor | None = None
+) -> torch.Tensor:
     out = torch.empty_like(a)
-    op_add2_bf16(a.contiguous(), b.contiguous(), out)
+    op_add2_bf16(a.contiguous(), b.contiguous(), out, d_active_m)
     return out
 
 
-def add3_bf16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+def add3_bf16(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, *, d_active_m: torch.Tensor | None = None
+) -> torch.Tensor:
     out = torch.empty_like(a)
-    op_add3_bf16(a.contiguous(), b.contiguous(), c.contiguous(), out)
+    op_add3_bf16(a.contiguous(), b.contiguous(), c.contiguous(), out, d_active_m)
     return out
 
 
@@ -416,6 +476,7 @@ def residual_mix(
     norms: list[torch.Tensor] | None = None,
     addend: torch.Tensor | None = None,
     eps: float = 1e-6,
+    d_active_m: torch.Tensor | None = None,
 ) -> list[torch.Tensor]:
     T, H = sources[0].shape
     device = sources[0].device
@@ -423,7 +484,7 @@ def residual_mix(
     norm_list = [] if norms is None else list(norms)
     out_dtype = torch.bfloat16 if norm_list else torch.float32
     outs = [torch.empty((T, H), dtype=out_dtype, device=device) for _ in range(n_streams)]
-    op_residual_mix([s.contiguous() for s in sources], addend, queries.contiguous(), norm_list, outs, float(eps))
+    op_residual_mix([s.contiguous() for s in sources], addend, queries.contiguous(), norm_list, outs, float(eps), d_active_m)
     return outs
 
 

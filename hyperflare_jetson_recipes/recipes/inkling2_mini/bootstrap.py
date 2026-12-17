@@ -134,6 +134,29 @@ class Inkling2MiniParameters(RecipeParameters):
             )
         return resolved
 
+    def adjust_rank_costs(self, costs, context):
+        costs = super().adjust_rank_costs(costs, context)
+        chunk = context.root.prefill_chunk
+        extra_ring_bytes = 40 * (chunk - 128) * 1600
+        extra_graph_bytes = 0
+        if chunk >= 512:
+            # H1_BF16 frees -3.3 MiB q8_32; +8 MiB above chunk=384 covers M=512 transient scratch cleanly.
+            extra_graph_bytes = 24 << 20
+        elif chunk >= 384:
+            extra_graph_bytes = 16 << 20
+        if extra_ring_bytes == 0 and extra_graph_bytes == 0:
+            return costs
+        return replace(
+            costs,
+            state_row_bytes=costs.state_row_bytes + extra_ring_bytes,
+            graph_bytes=costs.graph_bytes + extra_graph_bytes,
+            image_state_row_bytes=(
+                costs.image_state_row_bytes + extra_ring_bytes
+                if costs.image_state_row_bytes is not None
+                else None
+            ),
+        )
+
 
 def _default_parameters() -> Inkling2MiniParameters:
     from .recipe import RECIPE
@@ -252,7 +275,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             storage=core_storage,
             maximum_pages=max(pages, kv_va_budget // bytes_per_page),
             maximum_rows=max(state_rows + 1, row_va_budget // layout.row_bytes),
-            backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
+            backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
         inputs = SingleTableBatchInputs.allocate(
@@ -475,9 +498,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
 
     peak_bytes = {}
+    warmup_order = sorted(forwards, key=lambda n: signatures[n].kind == "vision", reverse=True)
     with phase(progress, "Warm up SM87 forwards", total=len(forwards)) as stage:
         with transient_ctx(), torch.cuda.stream(warm):
-            for name, fn in forwards.items():
+            for name in warmup_order:
+                fn = forwards[name]
                 pool.clear_for_preparation()
                 torch.cuda.reset_peak_memory_stats(device)
                 base_alloc = torch.cuda.memory_allocated(device)
@@ -488,10 +513,13 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     torch.cuda.empty_cache()
     release_unused()
 
+    # Capture vision before prefill so vision's single ~42 MiB contiguous ViT arena
+    # is allocated first in graph_pool and reused by prefill's smaller transient tensors.
     capture_order = tuple(
         sorted(
             forwards,
             key=lambda n: (
+                signatures[n].kind == "vision",
                 peak_bytes.get(n, 0),
                 signatures[n].batch_capacity * signatures[n].token_capacity,
                 signatures[n].kind == "prefill",
