@@ -4671,18 +4671,18 @@ __device__ __forceinline__ void b4b10_v35_tc128_do_1blk(
             b03[nt] = sm_b[br][(tid * 2 + 0) ^ (br & 7)];
         }
         {
-            const uint32_t a0 = ptq1_0_trit_step(vlo_lo, vhi_lo);
-            const uint32_t a1 = ptq1_0_trit_step(vlo_hi, vhi_hi);
-            const uint32_t a2 = ptq1_0_trit_step(vlo_lo, vhi_lo);
-            const uint32_t a3 = ptq1_0_trit_step(vlo_hi, vhi_hi);
+            const uint32_t a0 = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo);
+            const uint32_t a1 = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
+            const uint32_t a2 = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo);
+            const uint32_t a3 = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) mma_m16n8k32_s8(c[nt][0], c[nt][1], c[nt][2], c[nt][3], a0, a1, a2, a3, b03[nt].x, b03[nt].y);
         }
         {
-            const uint32_t a0 = ptq1_0_trit_step(vlo_lo, vhi_lo);
-            const uint32_t a1 = ptq1_0_trit_step(vlo_hi, vhi_hi);
-            const uint32_t a2 = ptq1_0_trit_step(vlo_lo, vhi_lo);
-            const uint32_t a3 = ptq1_0_trit_step(vlo_hi, vhi_hi);
+            const uint32_t a0 = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo);
+            const uint32_t a1 = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
+            const uint32_t a2 = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo);
+            const uint32_t a3 = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) mma_m16n8k32_s8(c[nt][0], c[nt][1], c[nt][2], c[nt][3], a0, a1, a2, a3, b03[nt].z, b03[nt].w);
         }
@@ -4701,8 +4701,8 @@ __device__ __forceinline__ void b4b10_v35_tc128_do_1blk(
 
     uint32_t w0_v5, w0_v6;
     {
-        const uint32_t a0 = ptq1_0_trit_last(vlo_lo, vhi_lo);
-        const uint32_t a1 = ptq1_0_trit_last(vlo_hi, vhi_hi);
+        const uint32_t a0 = ptq1_0_trit_last_iadd3(vlo_lo, vhi_lo);
+        const uint32_t a1 = ptq1_0_trit_last_iadd3(vlo_hi, vhi_hi);
         const uint32_t v5 = ((w2_lo.x >> sh) & 0xFFu) | (((w2_hi.x >> sh) & 0xFFu) << 16);
         uint32_t a2, a3;
         decode_2bytes_4consec_v35(v5, a2, a3, w0_v5);
@@ -4990,10 +4990,10 @@ __device__ __forceinline__ void unpack_k01(
     const uint32_t pk_hi = w01_base[clane_hi_w * 4 + tid];
     vlo_lo = __byte_perm(pk_lo, 0, 0x4140); vhi_lo = __byte_perm(pk_lo, 0, 0x4342);
     vlo_hi = __byte_perm(pk_hi, 0, 0x4140); vhi_hi = __byte_perm(pk_hi, 0, 0x4342);
-    ak0.x = ptq1_0_trit_step(vlo_lo, vhi_lo); ak0.y = ptq1_0_trit_step(vlo_hi, vhi_hi);
-    ak0.z = ptq1_0_trit_step(vlo_lo, vhi_lo); ak0.w = ptq1_0_trit_step(vlo_hi, vhi_hi);
-    ak1.x = ptq1_0_trit_step(vlo_lo, vhi_lo); ak1.y = ptq1_0_trit_step(vlo_hi, vhi_hi);
-    ak1.z = ptq1_0_trit_step(vlo_lo, vhi_lo); ak1.w = ptq1_0_trit_step(vlo_hi, vhi_hi);
+    ak0.x = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo); ak0.y = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
+    ak0.z = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo); ak0.w = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
+    ak1.x = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo); ak1.y = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
+    ak1.z = ptq1_0_trit_step_iadd3(vlo_lo, vhi_lo); ak1.w = ptq1_0_trit_step_iadd3(vlo_hi, vhi_hi);
 }
 
 __device__ __forceinline__ void unpack_k23(
@@ -5006,8 +5006,8 @@ __device__ __forceinline__ void unpack_k23(
     const uint2 w2_hi = *reinterpret_cast<const uint2 *>(sm_chunk + 1024 + clane_hi * 16 + is_up * 8);
     const uint32_t sh = (uint32_t)tid << 3;
     uint32_t w0_v5, w0_v6;
-    ak2.x = ptq1_0_trit_last(vlo_lo, vhi_lo);
-    ak2.y = ptq1_0_trit_last(vlo_hi, vhi_hi);
+    ak2.x = ptq1_0_trit_last_iadd3(vlo_lo, vhi_lo);
+    ak2.y = ptq1_0_trit_last_iadd3(vlo_hi, vhi_hi);
     const uint32_t v5 = ((w2_lo.x >> sh) & 0xFFu) | (((w2_hi.x >> sh) & 0xFFu) << 16);
     decode_2bytes_4consec_v35(v5, ak2.z, ak2.w, w0_v5);
     const uint32_t v6 = ((w2_lo.y >> sh) & 0xFFu) | (((w2_hi.y >> sh) & 0xFFu) << 16);
@@ -5140,7 +5140,8 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
     const int bpr_eff = (STATIC_BPR > 0) ? STATIC_BPR : bpr;
     const int iters = bpr_eff >> 1;
 
-    __shared__ __align__(16) __nv_bfloat16 sm_inter_lo[BM][64];
+    constexpr int SM_STRIDE = 68; // +4 BF16 pad eliminates 4-way SMEM bank conflict on paired-row SwiGLU store
+    __shared__ __align__(16) __nv_bfloat16 sm_inter_lo[BM][SM_STRIDE];
     __shared__ union {
         struct {
             __align__(16) uint4  q26[2][4 * B4_CHUNK_U4];
@@ -5149,7 +5150,7 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
             __align__(16) float2 db[2][BM];
             int32_t yrow[BM];
         } gemm;
-        __align__(16) __nv_bfloat16 inter_hi[BM][64];
+        __align__(16) __nv_bfloat16 inter_hi[BM][SM_STRIDE];
     } sm;
 
     const int start = tile_start[tile_idx];
@@ -5166,12 +5167,13 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
     const int p0_lo = (gid >> 1), p0_hi = p0_lo + 4;
     const int p1_lo = 8 + (gid >> 1), p1_hi = p1_lo + 4;
 
-    auto run_half_nt = [&]<int ACT_NT>(int half_idx, __nv_bfloat16 (*dst_sm)[64]) {
+    auto run_half_nt = [&]<int ACT_NT>(int half_idx, __nv_bfloat16 * dst_sm) {
         const int wtile0 = wtile_base + half_idx * 4;
-        const int wt_cnt = min(4, num_wtiles - wtile0);
+        // Inkling-2-Mini (I % 128 == 0 -> num_wtiles % 8 == 0) always has 4 full weight tiles per half.
+        const int wt_cnt = (STATIC_BPR > 0) ? 4 : min(4, num_wtiles - wtile0);
         if (wt_cnt <= 0) return;
         const int64_t chunk0 = ((int64_t)e * num_wtiles + wtile0) * iters;
-        const int wt_loc = (warp_n < wt_cnt) ? warp_n : 0;
+        const int wt_loc = (STATIC_BPR > 0) ? warp_n : ((warp_n < wt_cnt) ? warp_n : 0);
 
         stage_w13_nwt_async<THREADS, 1>(sm.gemm.q26[0], sm.gemm.sc[0], w13_q26, w13_scales, chunk0, iters, wt_cnt, 0, th);
         stage_b_kb_async<THREADS, ACT_NT * 8>(
@@ -5223,8 +5225,8 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
                     const float u_hi = is_up ? acc[nt][3] : p2;
                     const int r = nt * 8 + 2 * tid + is_up;
                     if (r < len) {
-                        dst_sm[r][c_lo] = __float2bfloat16(eval_swiglu(g_lo, u_lo, gate_cap, up_cap));
-                        dst_sm[r][c_hi] = __float2bfloat16(eval_swiglu(g_hi, u_hi, gate_cap, up_cap));
+                        dst_sm[r * SM_STRIDE + c_lo] = __float2bfloat16(eval_swiglu(g_lo, u_lo, gate_cap, up_cap));
+                        dst_sm[r * SM_STRIDE + c_hi] = __float2bfloat16(eval_swiglu(g_hi, u_hi, gate_cap, up_cap));
                     }
                 }
             };
@@ -5236,23 +5238,23 @@ __global__ void b4b10_v6_w13_2pass_fused_kernel(
 
     if constexpr (BM == 64) {
         if (len <= 48) {
-            run_half_nt.template operator()<6>(0, sm_inter_lo);
-            run_half_nt.template operator()<6>(1, sm.inter_hi);
+            run_half_nt.template operator()<6>(0, &sm_inter_lo[0][0]);
+            run_half_nt.template operator()<6>(1, &sm.inter_hi[0][0]);
         } else {
-            run_half_nt.template operator()<8>(0, sm_inter_lo);
-            run_half_nt.template operator()<8>(1, sm.inter_hi);
+            run_half_nt.template operator()<8>(0, &sm_inter_lo[0][0]);
+            run_half_nt.template operator()<8>(1, &sm.inter_hi[0][0]);
         }
     } else if constexpr (BM == 32) {
         if (len <= 24) {
-            run_half_nt.template operator()<3>(0, sm_inter_lo);
-            run_half_nt.template operator()<3>(1, sm.inter_hi);
+            run_half_nt.template operator()<3>(0, &sm_inter_lo[0][0]);
+            run_half_nt.template operator()<3>(1, &sm.inter_hi[0][0]);
         } else {
-            run_half_nt.template operator()<4>(0, sm_inter_lo);
-            run_half_nt.template operator()<4>(1, sm.inter_hi);
+            run_half_nt.template operator()<4>(0, &sm_inter_lo[0][0]);
+            run_half_nt.template operator()<4>(1, &sm.inter_hi[0][0]);
         }
     } else {
-        run_half_nt.template operator()<NT>(0, sm_inter_lo);
-        run_half_nt.template operator()<NT>(1, sm.inter_hi);
+        run_half_nt.template operator()<NT>(0, &sm_inter_lo[0][0]);
+        run_half_nt.template operator()<NT>(1, &sm.inter_hi[0][0]);
     }
 
     const float * sgn = signs_down + kb_out * 128;
@@ -5360,6 +5362,9 @@ __global__ void b4b10_v6_w13_8w_fused_kernel(
     if constexpr (BM == 64) {
         if (len <= 48) run_w13_8w.template operator()<6>();
         else           run_w13_8w.template operator()<8>();
+    } else if constexpr (BM == 32) {
+        if (len <= 24) run_w13_8w.template operator()<3>();
+        else           run_w13_8w.template operator()<4>();
     } else if constexpr (BM == 16) {
         // 81% of t16 tiles have len<=8: halve MMAs + sm_b staging + scale FMAs (0 spills!)
         if (len <= 8)  run_w13_8w.template operator()<1>();
@@ -5918,7 +5923,7 @@ void moe_ptq1_0_b4b10_prefill_v35_bf16(
     const bool use_v6_fused = use_t64 && max_t64 > 0 && use_fwht128 && (signs_down != nullptr) && ((I % 128) == 0) && ((H % 128) == 0) && (bpr_I <= 11);
 
     if (use_v6_fused) {
-        // v13 Fused BN=256 W13 (static-K, 2-pass 4w + ACT_NT fast-path + paired-row SwiGLU, 0 spills, bit-exact!)
+        // v14 Fused BN=256 W13 (static-K, 2-pass 4w + ACT_NT fast-path + IADD3 trit unpack + paired-row SwiGLU, 0 spills, bit-exact!)
         v6_moe::ensure_v6_moe_max_shared();
         if (bpr_H == 18) {
             v6_moe::b4b10_v6_w13_2pass_fused_kernel<64, 2, 18><<<dim3((unsigned)bpr_I, (unsigned)max_t64), 128, 0, stream>>>(

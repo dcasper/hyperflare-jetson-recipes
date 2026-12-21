@@ -789,24 +789,38 @@ __global__ void inkling2_attn_verify_k4v8_v35_kernel(
 }
 
 // ===========================================================================
-// 3. v3.5 Prefill K4V8 Tensor Core Flash-Attention (PREFILL_MODE=1: WARPS=8, BK=32, 2-stage cp.async, splits=1)
+// 3. v14 Prefill K4V8 Tensor Core Flash-Attention:
+//    - Tail (max_q_len <= 128): W=4, BK=32 (49.7 KiB -> 2 CTAs/SM)
+//    - Bulk (max_q_len >  128): W=12, BK=64 aliased sm_kv + single-stage raw_k + 2-stage raw_v
+//      (97.0 KiB -> 1 CTA/SM = 12 warps/SM = 3 warps/SMSP, 168 regs, 0 spills, bit-exact!)
+//      Exact full waves on 8 SMs for M=768 (12x8=96 CTAs) & M=512 (8x8=64 CTAs), -15..17% latency!
 // ===========================================================================
 template <int G, int WARPS, int BK>
 struct PrefillV35SmemLayout {
     static constexpr int Q_ROWS = WARPS * 16;
-    static constexpr int RPB_ROWS = (WARPS == 8) ? (BK + 52) : ((WARPS == 6) ? (BK + 40) : (BK + 32));
+    static constexpr int RPB_ROWS = (WARPS == 12) ? (BK + 72) : ((WARPS == 8) ? (BK + 52) : ((WARPS == 6) ? (BK + 40) : (BK + 32)));
+    static constexpr bool ALIASED_KV = (WARPS >= 12);
 
     uint4 sm_q[Q_ROWS][16];
     uint4 sm_rel[Q_ROWS][2];
     uint4 sm_rpb[RPB_ROWS][2];
     uint4 sm_k[BK][16];
-    uint4 sm_v[BK][16];
+    uint4 sm_v[ALIASED_KV ? 1 : BK][16];
 
     struct RawStage2S {
         uint4 k[BK][4];
         uint4 v[BK][8];
         uint2 ksf[BK];
-    } raw[2];
+    };
+    struct RawAliased {
+        uint4 k[BK][4];
+        uint2 ksf[BK];
+        uint4 v[2][BK][8];
+    };
+    union {
+        RawStage2S stages[ALIASED_KV ? 1 : 2];
+        RawAliased aliased;
+    } raw;
 };
 
 template <int G, int WARPS, int BK, int MIN_BLOCKS, bool IS_RING = false>
@@ -839,8 +853,9 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const __nv_bfloat16 * __restrict__ qg_gate = nullptr // optional [T, 2*H_q*128] for fused sigmoid head-gate epilogue
 ) {
     static_assert(BK == 32 || BK == 64, "PREFILL_MODE=1 uses BK=32 or BK=64");
-    static_assert(WARPS == 4 || WARPS == 6 || WARPS == 8, "WARPS must be 4, 6, or 8");
+    static_assert(WARPS == 4 || WARPS == 6 || WARPS == 8 || WARPS == 12, "WARPS must be 4, 6, 8, or 12");
     using SmemT = PrefillV35SmemLayout<G, WARPS, BK>;
+    constexpr bool ALIASED_KV = SmemT::ALIASED_KV;
     constexpr int Q_ROWS = WARPS * 16;
     constexpr int NT = BK / 8;
     constexpr int K16 = BK / 16;
@@ -920,7 +935,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         (static_cast<uint32_t>(ql_max_cta - ql_max_warp) << 8) |
         (v0 ? (1u << 16) : 0u) |
         (v1 ? (1u << 17) : 0u) |
-        (static_cast<uint32_t>(cta_pos_span & 0x3F) << 18);
+        (static_cast<uint32_t>(cta_pos_span & 0x7F) << 18);
 
     float m0 = v0 ? (__bfloat162float(sinks[(int64_t)(q_base_init + ql0_init) * sink_stride + (kh * G + (r0_init - ql0_init * G))]) * LOG2E) : -1e30f;
     float l0 = 1.0f;
@@ -940,7 +955,6 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         const bool same_page = (!IS_RING) && (((kb_t & (PAGE_TOKENS - 1)) + BK) <= PAGE_TOKENS);
         const int64_t uni_outer = IS_RING ? (int64_t)state_rows[b_cur] : (same_page ? (int64_t)__ldg(pt + (kb_t >> 7)) : 0);
         const int pg_inner0 = kb_t & (PAGE_TOKENS - 1);
-        auto & rs = sm.raw[st];
         auto slot_offset = [&](int ki, int & ip_out, int64_t & outer_out) {
             if constexpr (IS_RING) {
                 outer_out = uni_outer;
@@ -965,7 +979,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 slot_offset(ki, ip, outer_idx);
                 gptr = k_cache + outer_idx * k_row_stride + ((int64_t)ip * H_kv + kh) * 64 + c4 * 16;
             }
-            cp_async_cg_16(&rs.k[ki][c4], gptr, valid);
+            if constexpr (ALIASED_KV) cp_async_cg_16(&sm.raw.aliased.k[ki][c4], gptr, valid);
+            else                      cp_async_cg_16(&sm.raw.stages[st].k[ki][c4], gptr, valid);
         }
 #pragma unroll 1
         for (int idx = threadIdx.x; idx < BK * 8; idx += CTA_THR) {
@@ -977,7 +992,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 slot_offset(ki, ip, outer_idx);
                 gptr = v_cache + outer_idx * v_row_stride + ((int64_t)ip * H_kv + kh) * 128 + c8 * 16;
             }
-            cp_async_cg_16(&rs.v[ki][c8], gptr, valid);
+            if constexpr (ALIASED_KV) cp_async_cg_16(&sm.raw.aliased.v[st][ki][c8], gptr, valid);
+            else                      cp_async_cg_16(&sm.raw.stages[st].v[ki][c8], gptr, valid);
         }
         for (int ki = threadIdx.x; ki < BK; ki += CTA_THR) {
             const bool valid = (kb_t + ki < k_end);
@@ -987,7 +1003,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
                 slot_offset(ki, ip, outer_idx);
                 gptr = ksf_cache + outer_idx * ksf_row_stride + ((int64_t)ip * H_kv + kh) * 8;
             }
-            cp_async_ca_8(&rs.ksf[ki], gptr, valid);
+            if constexpr (ALIASED_KV) cp_async_ca_8(&sm.raw.aliased.ksf[ki], gptr, valid);
+            else                      cp_async_ca_8(&sm.raw.stages[st].ksf[ki], gptr, valid);
         }
         cp_async_commit();
     };
@@ -1001,32 +1018,43 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         const int ld_sf_shift = ((ld_w >> 1) & 3) * 8;
         const int half_warp = threadIdx.x >> 4;
 
-        if (kb + BK < k_end) {
-            int inner_next = inner_kb;
-            if constexpr (IS_RING) {
-                inner_next += BK;
-                while (inner_next >= ring_len) inner_next -= ring_len;
+        if constexpr (!ALIASED_KV) {
+            if (kb + BK < k_end) {
+                int inner_next = inner_kb;
+                if constexpr (IS_RING) {
+                    inner_next += BK;
+                    while (inner_next >= ring_len) inner_next -= ring_len;
+                }
+                issue_kv_2s(kb + BK, inner_next, stage ^ 1);
             }
-            issue_kv_2s(kb + BK, inner_next, stage ^ 1);
-        }
-        const auto & rs = sm.raw[stage];
+            const auto & rs = sm.raw.stages[stage];
 #pragma unroll 1
-        for (int ki = half_warp; ki < BK; ki += N_HW) {
-            const uint32_t k_packed = reinterpret_cast<const uint32_t *>(&rs.k[ki][0])[ld_w];
-            const uint2 ksf2 = rs.ksf[ki];
-            const uint32_t sf_u32 = (ld_w < 8) ? ksf2.x : ksf2.y;
-            const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
-            const uint2 v_packed = reinterpret_cast<const uint2 *>(&rs.v[ki][0])[ld_w];
-            const int swz = ld_w ^ (ki & 7);
-            sm.sm_k[ki][swz] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
-            sm.sm_v[ki][swz] = e4m3x8_to_f16x8(v_packed);
+            for (int ki = half_warp; ki < BK; ki += N_HW) {
+                const uint32_t k_packed = reinterpret_cast<const uint32_t *>(&rs.k[ki][0])[ld_w];
+                const uint2 ksf2 = rs.ksf[ki];
+                const uint32_t sf_u32 = (ld_w < 8) ? ksf2.x : ksf2.y;
+                const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
+                const uint2 v_packed = reinterpret_cast<const uint2 *>(&rs.v[ki][0])[ld_w];
+                const int swz = ld_w ^ (ki & 7);
+                sm.sm_k[ki][swz] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
+                sm.sm_v[ki][swz] = e4m3x8_to_f16x8(v_packed);
+            }
+        } else {
+#pragma unroll 1
+            for (int ki = half_warp; ki < BK; ki += N_HW) {
+                const uint32_t k_packed = reinterpret_cast<const uint32_t *>(&sm.raw.aliased.k[ki][0])[ld_w];
+                const uint2 ksf2 = sm.raw.aliased.ksf[ki];
+                const uint32_t sf_u32 = (ld_w < 8) ? ksf2.x : ksf2.y;
+                const uint8_t  sf_byte = static_cast<uint8_t>((sf_u32 >> ld_sf_shift) & 0xFFu);
+                sm.sm_k[ki][ld_w ^ (ki & 7)] = k4x8_scaled_to_f16x8(k_packed, e4m3_sf_to_half2(sf_byte));
+            }
         }
 
-        const int pos_q_min_cur = pos_q_max_cta - static_cast<int>((sr_packed >> 18) & 0x3Fu);
+        const int pos_q_min_cur = pos_q_max_cta - static_cast<int>((sr_packed >> 18) & 0x7Fu);
         const int d_hi_cta = pos_q_max_cta - kb;
         const bool tile_has_rpb = ((pos_q_min_cur - (kb + BK - 1)) < rel_extent) && (d_hi_cta >= 0);
         if (tile_has_rpb) {
-            const int n_rpb = min(SmemT::RPB_ROWS, static_cast<int>((sr_packed >> 18) & 0x3Fu) + BK + 8);
+            const int n_rpb = min(SmemT::RPB_ROWS, static_cast<int>((sr_packed >> 18) & 0x7Fu) + BK + 8);
             for (int idx = threadIdx.x; idx < n_rpb * 2; idx += CTA_THR) {
                 const int u = idx >> 1;
                 const int half_c = idx & 1;
@@ -1037,6 +1065,17 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
         }
         __syncthreads();
+        if constexpr (ALIASED_KV) {
+            // raw.aliased.k is now free and V(t) lives in raw.aliased.v[stage]; prefetch K(t+1)+V(t+1) across Q@K^T+RPB+Softmax+P@V!
+            if (kb + BK < k_end) {
+                int inner_next = inner_kb;
+                if constexpr (IS_RING) {
+                    inner_next += BK;
+                    while (inner_next >= ring_len) inner_next -= ring_len;
+                }
+                issue_kv_2s(kb + BK, inner_next, stage ^ 1);
+            }
+        }
 
         // S = Q @ K^T
         float s0[NT], s1[NT], s2[NT], s3[NT];
@@ -1156,7 +1195,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             }
         }
 
-        // In-place online softmax (eliminates 16-reg p0..p3 temp arrays!)
+        // Interleaved row0/row1 in-place online softmax (hides exp2f SFU latency & eliminates p0..p3 temp arrays!)
         float rm0 = fmaxf(s0[0], s1[0]);
         float rm1 = fmaxf(s2[0], s3[0]);
 #pragma unroll
@@ -1165,72 +1204,68 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             rm1 = fmaxf(rm1, fmaxf(s2[j], s3[j]));
         }
         rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1, 4));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1, 4));
         rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2, 4));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2, 4));
         const float nm0 = fmaxf(m0, rm0);
+        const float nm1 = fmaxf(m1, rm1);
 
-        float lb0 = 0.0f;
         const bool act0 = lv0 && (nm0 > -1e20f);
-        if (act0) {
-            if (nm0 > m0) {
-                const float alpha0 = (m0 > -1e20f) ? exp2f(m0 - nm0) : 0.0f;
-                l0 *= alpha0;
+        const bool act1 = lv1 && (nm1 > -1e20f);
+        if (act0 && nm0 > m0) {
+            const float alpha0 = (m0 > -1e20f) ? exp2f(m0 - nm0) : 0.0f;
+            l0 *= alpha0;
 #pragma unroll
-                for (int nb = 0; nb < 16; ++nb) { o_acc[nb].x *= alpha0; o_acc[nb].y *= alpha0; }
-                m0 = nm0;
-            }
+            for (int nb = 0; nb < 16; ++nb) { o_acc[nb].x *= alpha0; o_acc[nb].y *= alpha0; }
+            m0 = nm0;
+        }
+        if (act1 && nm1 > m1) {
+            const float alpha1 = (m1 > -1e20f) ? exp2f(m1 - nm1) : 0.0f;
+            l1 *= alpha1;
+#pragma unroll
+            for (int nb = 0; nb < 16; ++nb) { o_acc[nb].z *= alpha1; o_acc[nb].w *= alpha1; }
+            m1 = nm1;
+        }
+        float lb0 = 0.0f, lb1 = 0.0f;
+        if (act0 && act1) {
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                // Masked entries are -1e30f and m0 > -1e20f, so exp2f(-1e30f - m0) == 0.0f exact in FTZ.
+                // Masked entries are -1e30f and m > -1e20f, so exp2f(-1e30f - m) == 0.0f exact in FTZ.
                 s0[j] = exp2f(s0[j] - m0);
+                s2[j] = exp2f(s2[j] - m1);
                 s1[j] = exp2f(s1[j] - m0);
+                s3[j] = exp2f(s3[j] - m1);
                 lb0 += s0[j] + s1[j];
+                lb1 += s2[j] + s3[j];
             }
         } else {
+            if (act0) {
 #pragma unroll
-            for (int j = 0; j < NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                for (int j = 0; j < NT; ++j) { s0[j] = exp2f(s0[j] - m0); s1[j] = exp2f(s1[j] - m0); lb0 += s0[j] + s1[j]; }
+            } else {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+            }
+            if (act1) {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) { s2[j] = exp2f(s2[j] - m1); s3[j] = exp2f(s3[j] - m1); lb1 += s2[j] + s3[j]; }
+            } else {
+#pragma unroll
+                for (int j = 0; j < NT; ++j) { s2[j] = 0.0f; s3[j] = 0.0f; }
+            }
         }
         lb0 += __shfl_xor_sync(0xFFFFFFFFu, lb0, 1, 4);
+        lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 1, 4);
         lb0 += __shfl_xor_sync(0xFFFFFFFFu, lb0, 2, 4);
+        lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 2, 4);
         if (act0) l0 += lb0;
+        if (act1) l1 += lb1;
 
-        uint32_t pa0[K16], pa2[K16];
+        uint32_t pa0[K16], pa1[K16], pa2[K16], pa3[K16];
 #pragma unroll
         for (int ksub = 0; ksub < K16; ++ksub) {
             pa0[ksub] = pack_f16x2_rn(s0[ksub * 2], s1[ksub * 2]);
             pa2[ksub] = pack_f16x2_rn(s0[ksub * 2 + 1], s1[ksub * 2 + 1]);
-        }
-
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1, 4));
-        rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2, 4));
-        const float nm1 = fmaxf(m1, rm1);
-
-        float lb1 = 0.0f;
-        const bool act1 = lv1 && (nm1 > -1e20f);
-        if (act1) {
-            if (nm1 > m1) {
-                const float alpha1 = (m1 > -1e20f) ? exp2f(m1 - nm1) : 0.0f;
-                l1 *= alpha1;
-#pragma unroll
-                for (int nb = 0; nb < 16; ++nb) { o_acc[nb].z *= alpha1; o_acc[nb].w *= alpha1; }
-                m1 = nm1;
-            }
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                s2[j] = exp2f(s2[j] - m1);
-                s3[j] = exp2f(s3[j] - m1);
-                lb1 += s2[j] + s3[j];
-            }
-        } else {
-#pragma unroll
-            for (int j = 0; j < NT; ++j) { s2[j] = 0.0f; s3[j] = 0.0f; }
-        }
-        lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 1, 4);
-        lb1 += __shfl_xor_sync(0xFFFFFFFFu, lb1, 2, 4);
-        if (act1) l1 += lb1;
-
-        uint32_t pa1[K16], pa3[K16];
-#pragma unroll
-        for (int ksub = 0; ksub < K16; ++ksub) {
             pa1[ksub] = pack_f16x2_rn(s2[ksub * 2], s3[ksub * 2]);
             pa3[ksub] = pack_f16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
         }
@@ -1238,6 +1273,16 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
         if constexpr (IS_RING) {
             inner_kb += BK;
             while (inner_kb >= ring_len) inner_kb -= ring_len;
+        }
+
+        if constexpr (ALIASED_KV) {
+            __syncthreads();
+#pragma unroll 1
+            for (int ki = half_warp; ki < BK; ki += N_HW) {
+                const uint2 v_packed = reinterpret_cast<const uint2 *>(&sm.raw.aliased.v[stage][ki][0])[ld_w];
+                sm.sm_k[ki][ld_w ^ (ki & 7)] = e4m3x8_to_f16x8(v_packed);
+            }
+            __syncthreads();
         }
 
 #pragma unroll
@@ -1249,7 +1294,8 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             for (int ksub = 0; ksub < K16; ++ksub) {
                 const int vr = ksub * 16 + (lane & 15);
                 uint32_t vb[4];
-                ldmatrix_m8n8x4_trans(vb, &sm.sm_v[vr][vc ^ (vr & 7)]);
+                if constexpr (ALIASED_KV) ldmatrix_m8n8x4_trans(vb, &sm.sm_k[vr][vc ^ (vr & 7)]);
+                else                      ldmatrix_m8n8x4_trans(vb, &sm.sm_v[vr][vc ^ (vr & 7)]);
                 mma_m16n8k16_f16(o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w,
                                   pa0[ksub], pa1[ksub], pa2[ksub], pa3[ksub], vb[0], vb[1],
                                   o_acc[nb0].x, o_acc[nb0].y, o_acc[nb0].z, o_acc[nb0].w);

@@ -4721,8 +4721,8 @@ static inline void launch_q4_hmma_v35_prod(
         return;
     }
     // v13: 128x192 1x8w st2 mb2 (46.6 KiB SMEM -> 2 CTAs/SM, 96 acc regs, 0 spills) for large N divisible by 192
-    // (e.g. wq_gate N=6144 -> 32 CTAs = 2 full 8-SM waves, 33% fewer input activation reads vs 128x128).
-    if (N >= 3072 && (N % 192) == 0) {
+    // (wq_gate N=6144 -> 32 CTAs, wo N=2304 -> 12 CTAs; 33% fewer input activation reads vs 128x128).
+    if (N >= 2304 && (N % 192) == 0) {
         run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 192>{},
                 std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
                 std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});

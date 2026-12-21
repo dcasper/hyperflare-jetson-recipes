@@ -3450,10 +3450,11 @@ void inkling2_attn_prefill_k4v8(
         ? reinterpret_cast<const __nv_bfloat16 *>(qg_gate_opt->data_ptr())
         : nullptr;
 
-    // v13 Prefill K4V8 Flash-Attention:
+    // v14 Prefill K4V8 Flash-Attention:
     //   - Specializes IS_RING (Paged vs Ring KV) to strip ring branches from all 48 paged target layers.
     //   - max_q_len <= 128 (tail prefill): W=4, BK=32 (49.7 KiB -> 2 CTAs/SM, 2x CTAs, -20%..-45% faster!)
-    //   - max_q_len >  128 (bulk prefill): W=8, BK=64 (98.9 KiB -> 1 CTA/SM, halves K/V DRAM reads & dequant!)
+    //   - max_q_len >  128 (bulk prefill): W=12, BK=64 aliased sm_kv + 2-stage raw_v (97.0 KiB -> 1 CTA/SM = 12w/SM,
+    //     3 warps/SMSP, 168 regs, 0 spills, exact 96/64 CTAs for M=768/512, -15..17% faster than W=8 BK=64!)
     auto launch_prefill = [&](auto w_tag, auto bk_tag, auto mb_tag) {
         constexpr int W = decltype(w_tag)::value;
         constexpr int BK = decltype(bk_tag)::value;
@@ -3472,7 +3473,7 @@ void inkling2_attn_prefill_k4v8(
         );
     };
     if (max_q_len > 128) {
-        launch_prefill(std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
+        launch_prefill(std::integral_constant<int, 12>{}, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
     } else {
         launch_prefill(std::integral_constant<int, 4>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{});
     }
