@@ -4082,6 +4082,150 @@ __global__ void q4_0_embedding_bf16_kernel(
     }
 }
 
+static __device__ __forceinline__ uint32_t embed_cache_set(uint32_t tid, uint32_t set_mask) {
+    return ((tid * 2654435761u) >> 16) & set_mask;
+}
+
+template <typename IdxT>
+__launch_bounds__(128)
+__global__ void q4_0_gpu_cache_lookup_kernel(
+    const IdxT * __restrict__ ids,
+    const int4 * __restrict__ cache_tags,
+    int64_t * __restrict__ cold_ids,
+    int32_t * __restrict__ hit_slots,
+    const int64_t N,
+    const int64_t total_rows,
+    const int64_t vocab_size,
+    const uint32_t set_mask
+) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_rows) return;
+    if (i >= N) {
+        cold_ids[i] = -1;
+        return;
+    }
+    const int64_t tid = (int64_t)ids[i];
+    if (tid < 0 || tid >= vocab_size) {
+        cold_ids[i] = -1;
+        hit_slots[i] = -1;
+        return;
+    }
+    const uint32_t set = embed_cache_set((uint32_t)tid, set_mask);
+    const int32_t key = (int32_t)(tid + 1);
+    const int4 tags = cache_tags[set];
+    int32_t slot = -1;
+    if (tags.x == key) slot = (int32_t)(set * 4u + 0u);
+    else if (tags.y == key) slot = (int32_t)(set * 4u + 1u);
+    else if (tags.z == key) slot = (int32_t)(set * 4u + 2u);
+    else if (tags.w == key) slot = (int32_t)(set * 4u + 3u);
+
+    if (slot >= 0) {
+        hit_slots[i] = slot;
+        cold_ids[i] = -1;
+    } else {
+        hit_slots[i] = -1;
+        cold_ids[i] = tid;
+    }
+}
+
+__launch_bounds__(256)
+__global__ void q4_0_hybrid_embed_dequant_bf16_kernel(
+    const uint4 * __restrict__ cache_qs,
+    const __half * __restrict__ cache_scales,
+    const uint4 * __restrict__ staged_qs,
+    const __half * __restrict__ staged_scales,
+    const int32_t * __restrict__ hit_slots,
+    const int64_t * __restrict__ cold_ids,
+    __nv_bfloat16 * __restrict__ out,
+    const int32_t cache_slots,
+    const int64_t K
+) {
+    const int64_t tok = blockIdx.x;
+    const int32_t slot = hit_slots[tok];
+    const int64_t cid = cold_ids[tok];
+    const int64_t n_halves = K >> 4;
+    const int64_t nb32 = K >> 5;
+    uint4 * dst_u4 = reinterpret_cast<uint4 *>(out + tok * K);
+
+    const uint4 * row_qs = nullptr;
+    const __half * row_sc = nullptr;
+    if (slot >= 0 && slot < cache_slots) {
+        row_qs = cache_qs + (int64_t)slot * nb32;
+        row_sc = cache_scales + (int64_t)slot * nb32;
+    } else if (cid >= 0) {
+        row_qs = staged_qs + tok * nb32;
+        row_sc = staged_scales + tok * nb32;
+    } else {
+        const uint4 zero4 = make_uint4(0, 0, 0, 0);
+        for (int64_t i = threadIdx.x; i < n_halves * 2; i += blockDim.x) {
+            dst_u4[i] = zero4;
+        }
+        return;
+    }
+
+    for (int64_t gi = threadIdx.x; gi < n_halves; gi += blockDim.x) {
+        const int64_t ib = gi >> 1;
+        const int shift = (int)(gi & 1) * 4;
+        const float d = __half2float(__ldg(row_sc + ib));
+        const uint4 w = __ldg(row_qs + ib);
+        uint4 out0, out1;
+        unpack_q4_half16(w, d, shift, out0, out1);
+        dst_u4[gi * 2 + 0] = out0;
+        dst_u4[gi * 2 + 1] = out1;
+    }
+}
+
+__launch_bounds__(128)
+__global__ void q4_0_gpu_cache_insert_kernel(
+    const int64_t * __restrict__ cold_ids,
+    const uint4 * __restrict__ staged_qs,
+    const __half * __restrict__ staged_scales,
+    uint4 * __restrict__ cache_qs,
+    __half * __restrict__ cache_scales,
+    int32_t * __restrict__ cache_tags,
+    uint8_t * __restrict__ cache_rr,
+    const int64_t N,
+    const int64_t nb32,
+    const uint32_t set_mask
+) {
+    const int64_t tok = blockIdx.x;
+    __shared__ int32_t s_slot;
+    if (threadIdx.x == 0) {
+        int32_t slot = -1;
+        const int64_t tid = cold_ids[tok];
+        if (tid >= 0) {
+            const uint32_t my_set = embed_cache_set((uint32_t)tid, set_mask);
+            bool last_writer = true;
+            for (int64_t j = tok + 1; j < N; ++j) {
+                const int64_t jid = cold_ids[j];
+                if (jid >= 0 && embed_cache_set((uint32_t)jid, set_mask) == my_set) {
+                    last_writer = false;
+                    break;
+                }
+            }
+            if (last_writer) {
+                const uint8_t w = cache_rr[my_set] & 3u;
+                cache_rr[my_set] = (uint8_t)((w + 1u) & 3u);
+                slot = (int32_t)(my_set * 4u + w);
+                cache_tags[slot] = (int32_t)(tid + 1);
+            }
+        }
+        s_slot = slot;
+    }
+    __syncthreads();
+    const int32_t slot = s_slot;
+    if (slot < 0) return;
+
+    const uint4 * src_q = staged_qs + tok * nb32;
+    const __half * src_s = staged_scales + tok * nb32;
+    uint4 * dst_q = cache_qs + (int64_t)slot * nb32;
+    __half * dst_s = cache_scales + (int64_t)slot * nb32;
+    for (int64_t t = threadIdx.x; t < nb32; t += blockDim.x) {
+        dst_q[t] = src_q[t];
+        dst_s[t] = src_s[t];
+    }
+}
+
 // Fused DFlash2 ephemeral block non-causal self-attention (blk <= 16, HD = 128)
 // + exact online-softmax LSE merge with committed context (o_ctx, lse_ctx_log2).
 // Grid: (H_Q, B), Block: 128 threads (4 warps). One CTA loads K/V for (b, h_kv) into SMEM once.
@@ -5365,6 +5509,96 @@ void q4_0_embedding_bf16(torch::Tensor qs, torch::Tensor scales, torch::Tensor i
     }
 }
 
+void q4_0_gpu_cache_lookup(
+    torch::Tensor ids,
+    torch::Tensor cache_tags,
+    torch::Tensor cold_ids,
+    torch::Tensor hit_slots,
+    int64_t vocab_size,
+    int64_t num_sets
+) {
+    const int64_t N = ids.numel();
+    const int64_t total_rows = cold_ids.numel();
+    TORCH_CHECK(num_sets > 0 && (num_sets & (num_sets - 1)) == 0, "num_sets must be power of 2");
+    TORCH_CHECK(hit_slots.numel() >= N && total_rows >= N);
+    const uint32_t set_mask = (uint32_t)(num_sets - 1);
+    const unsigned grid = (unsigned)((total_rows + 127) / 128);
+    if (grid == 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const int4 * tags_p = reinterpret_cast<const int4 *>(cache_tags.data_ptr<int32_t>());
+    if (ids.dtype() == torch::kInt32) {
+        q4_0_gpu_cache_lookup_kernel<int32_t><<<grid, 128, 0, stream>>>(
+            ids.data_ptr<int32_t>(), tags_p, cold_ids.data_ptr<int64_t>(),
+            hit_slots.data_ptr<int32_t>(), N, total_rows, vocab_size, set_mask
+        );
+    } else {
+        q4_0_gpu_cache_lookup_kernel<int64_t><<<grid, 128, 0, stream>>>(
+            ids.data_ptr<int64_t>(), tags_p, cold_ids.data_ptr<int64_t>(),
+            hit_slots.data_ptr<int32_t>(), N, total_rows, vocab_size, set_mask
+        );
+    }
+}
+
+void q4_0_hybrid_embed_dequant_bf16(
+    torch::Tensor cache_qs,
+    torch::Tensor cache_scales,
+    torch::Tensor staged_qs,
+    torch::Tensor staged_scales,
+    torch::Tensor hit_slots,
+    torch::Tensor cold_ids,
+    torch::Tensor out,
+    int64_t cache_slots
+) {
+    const int64_t N = hit_slots.numel();
+    const int64_t K = out.size(-1);
+    TORCH_CHECK(K % QK_Q8_0 == 0);
+    if (N == 0) return;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    q4_0_hybrid_embed_dequant_bf16_kernel<<<(unsigned)N, 256, 0, stream>>>(
+        reinterpret_cast<const uint4 *>(cache_qs.data_ptr()),
+        reinterpret_cast<const __half *>(cache_scales.data_ptr()),
+        reinterpret_cast<const uint4 *>(staged_qs.data_ptr()),
+        reinterpret_cast<const __half *>(staged_scales.data_ptr()),
+        hit_slots.data_ptr<int32_t>(),
+        cold_ids.data_ptr<int64_t>(),
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+        (int32_t)cache_slots,
+        K
+    );
+}
+
+void q4_0_gpu_cache_insert(
+    torch::Tensor cold_ids,
+    torch::Tensor staged_qs,
+    torch::Tensor staged_scales,
+    torch::Tensor cache_qs,
+    torch::Tensor cache_scales,
+    torch::Tensor cache_tags,
+    torch::Tensor cache_rr,
+    int64_t N,
+    int64_t hidden_size,
+    int64_t num_sets
+) {
+    TORCH_CHECK(hidden_size % QK_Q8_0 == 0);
+    TORCH_CHECK(num_sets > 0 && (num_sets & (num_sets - 1)) == 0);
+    if (N == 0) return;
+    const int64_t nb32 = hidden_size >> 5;
+    const uint32_t set_mask = (uint32_t)(num_sets - 1);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    q4_0_gpu_cache_insert_kernel<<<(unsigned)N, 128, 0, stream>>>(
+        cold_ids.data_ptr<int64_t>(),
+        reinterpret_cast<const uint4 *>(staged_qs.data_ptr()),
+        reinterpret_cast<const __half *>(staged_scales.data_ptr()),
+        reinterpret_cast<uint4 *>(cache_qs.data_ptr()),
+        reinterpret_cast<__half *>(cache_scales.data_ptr()),
+        cache_tags.data_ptr<int32_t>(),
+        cache_rr.data_ptr<uint8_t>(),
+        N,
+        nb32,
+        set_mask
+    );
+}
+
 void fused_dflash_block_attn_merge_bf16(
     torch::Tensor q, torch::Tensor k_blk, torch::Tensor v_blk,
     torch::Tensor o_ctx, torch::Tensor lse_ctx_log2, torch::Tensor ctx_seqlens,
@@ -5433,6 +5667,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("bias"), py::arg("K"), py::arg("d_active_m") = c10::nullopt);
     m.def("q4_0_dequant_bf16", &q4_0_dequant_bf16, "Aligned Q4_0 vectorized dequant -> BF16");
     m.def("q4_0_embedding_bf16", &q4_0_embedding_bf16, "Aligned Q4_0 direct row embedding lookup -> BF16");
+    m.def("q4_0_gpu_cache_lookup", &q4_0_gpu_cache_lookup, "4-way set-associative GPU Q4_0 embedding cache lookup");
+    m.def("q4_0_hybrid_embed_dequant_bf16", &q4_0_hybrid_embed_dequant_bf16, "Hybrid GPU-cache / disk-staged Q4_0 embedding dequant -> BF16");
+    m.def("q4_0_gpu_cache_insert", &q4_0_gpu_cache_insert, "Race-free 4-way set-associative GPU Q4_0 embedding cache insert");
     m.def("fused_dflash_context_kv_write_packed_fp8", &fused_dflash_context_kv_write_packed_fp8, "Fused DFlash2 context K/V norm+YaRN RoPE+packed FP8 write");
     m.def("fused_dflash_qkv_norm_rope_bf16", &fused_dflash_qkv_norm_rope_bf16, "Fused DFlash2 Q/K/V split + norm + YaRN RoPE");
     m.def("fused_dflash_block_attn_merge_bf16", &fused_dflash_block_attn_merge_bf16, "Fused DFlash2 ephemeral block self-attention + context LSE merge");

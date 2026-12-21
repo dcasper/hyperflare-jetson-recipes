@@ -268,6 +268,53 @@ def op_q4_0_embedding_bf16(
     _pq2_q8_ext().q4_0_embedding_bf16(qs, scales, ids, out, vocab_size)
 
 
+@torch.library.custom_op("bonsai9b::q4_0_gpu_cache_lookup", mutates_args=("cold_ids", "hit_slots"))
+def op_q4_0_gpu_cache_lookup(
+    ids: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cold_ids: torch.Tensor,
+    hit_slots: torch.Tensor,
+    vocab_size: int,
+    num_sets: int,
+) -> None:
+    _pq2_q8_ext().q4_0_gpu_cache_lookup(ids, cache_tags, cold_ids, hit_slots, vocab_size, num_sets)
+
+
+@torch.library.custom_op("bonsai9b::q4_0_hybrid_embed_dequant_bf16", mutates_args=("out",))
+def op_q4_0_hybrid_embed_dequant_bf16(
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    hit_slots: torch.Tensor,
+    cold_ids: torch.Tensor,
+    out: torch.Tensor,
+    cache_slots: int,
+) -> None:
+    _pq2_q8_ext().q4_0_hybrid_embed_dequant_bf16(
+        cache_qs, cache_scales, staged_qs, staged_scales, hit_slots, cold_ids, out, cache_slots,
+    )
+
+
+@torch.library.custom_op("bonsai9b::q4_0_gpu_cache_insert", mutates_args=("cache_qs", "cache_scales", "cache_tags", "cache_rr"))
+def op_q4_0_gpu_cache_insert(
+    cold_ids: torch.Tensor,
+    staged_qs: torch.Tensor,
+    staged_scales: torch.Tensor,
+    cache_qs: torch.Tensor,
+    cache_scales: torch.Tensor,
+    cache_tags: torch.Tensor,
+    cache_rr: torch.Tensor,
+    n: int,
+    hidden_size: int,
+    num_sets: int,
+) -> None:
+    _pq2_q8_ext().q4_0_gpu_cache_insert(
+        cold_ids, staged_qs, staged_scales, cache_qs, cache_scales, cache_tags, cache_rr,
+        n, hidden_size, num_sets,
+    )
+
+
 @torch.library.custom_op("bonsai9b::fused_dflash_block_attn_merge_bf16", mutates_args=("out",))
 def op_fused_dflash_block_attn_merge_bf16(
     q: torch.Tensor, k_blk: torch.Tensor, v_blk: torch.Tensor,

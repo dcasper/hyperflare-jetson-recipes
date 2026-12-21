@@ -569,3 +569,130 @@ def test_bonsai_and_default_early_exit_invariance():
     assert inspect.signature(PreparedSpeculativeDistributions.run).parameters["d_active_m"].default is None
     assert inspect.signature(PreparedProbabilityNormalization.run).parameters["d_active_m"].default is None
     assert inspect.signature(PreparedDSparkRound.__init__).parameters["support_tailskip_early_exit"].default is False
+
+
+def test_inkling2_parameters_embed_gpu_cache_slots_validation():
+    default = _resolve_cli([])
+    assert default.offload_embed_disk is False
+    assert default.embed_gpu_cache_slots == 0
+
+    offload_only = _resolve_cli(["--offload-embed-disk"])
+    assert offload_only.offload_embed_disk is True
+    assert offload_only.embed_gpu_cache_slots == 0
+
+    cached = _resolve_cli(["--offload-embed-disk", "--embed-gpu-cache-slots", "16384"])
+    assert cached.offload_embed_disk is True
+    assert cached.embed_gpu_cache_slots == 16384
+
+    for valid in ("4", "1024", "8192", "32768"):
+        assert _resolve_cli(["--offload-embed-disk", "--embed-gpu-cache-slots", valid]).embed_gpu_cache_slots == int(valid)
+
+    with pytest.raises(UsageError, match="--offload-embed-disk"):
+        _resolve_cli(["--embed-gpu-cache-slots", "16384"])
+    for bad in ("1", "2", "3", "6", "12000", "24576"):
+        with pytest.raises(UsageError, match="power of 2 >= 4"):
+            _resolve_cli(["--offload-embed-disk", "--embed-gpu-cache-slots", bad])
+
+
+def test_disk_embed_gpu_cache_geometry_and_default_invariance():
+    import inspect
+    from hyperflare_jetson_recipes.components.disk_embed import DiskQ4EmbedGpuCache, DiskQ4EmbedState
+
+    assert inspect.signature(DiskQ4EmbedState.allocate).parameters["gpu_cache_slots"].default == 0
+    cache = DiskQ4EmbedGpuCache.allocate(16384, vocab_size=200058, hidden_size=2304, device=torch.device("cpu"))
+    assert cache.slots == 16384
+    assert cache.num_sets == 4096
+    assert cache.qs.shape == (16384, 1152)
+    assert cache.scales.shape == (16384, 144)
+    assert cache.tags.shape == (4096, 4)
+    assert cache.rr.shape == (4096,)
+    assert cache.nbytes == 16384 * (1152 + 144) + 4096 * (16 + 1)
+    assert len(cache.zero_tensors()) == 4
+
+    with pytest.raises(ValueError, match="power of 2 >= 4"):
+        DiskQ4EmbedGpuCache.allocate(100, vocab_size=200058, hidden_size=2304, device=torch.device("cpu"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SM87 GPU embed cache kernel test")
+def test_disk_embed_gpu_cache_cuda_bit_exact_and_graph_safe():
+    from hyperflare_jetson_recipes.components.pq2_q8_linear import (
+        op_q4_0_gpu_cache_insert,
+        op_q4_0_gpu_cache_lookup,
+        op_q4_0_hybrid_embed_dequant_bf16,
+        q4_0_embedding,
+    )
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    V, H = 4096, 2304
+    nb32 = H // 32
+    full_qs = torch.randint(0, 256, (V, H // 2), dtype=torch.uint8, device=device)
+    full_sc = (torch.randn((V, nb32), device=device) * 0.1).to(torch.float16).view(torch.uint8)
+
+    slots = 64
+    num_sets = slots // 4
+    cache_qs = torch.zeros((slots, H // 2), dtype=torch.uint8, device=device)
+    cache_sc = torch.zeros((slots, H // 16), dtype=torch.uint8, device=device)
+    cache_tags = torch.zeros((num_sets, 4), dtype=torch.int32, device=device)
+    cache_rr = torch.zeros((num_sets,), dtype=torch.uint8, device=device)
+
+    def run_step(ids: torch.Tensor, total_rows: int):
+        flat = ids.reshape(-1)
+        n = flat.numel()
+        cold_ids = torch.empty((total_rows,), dtype=torch.int64, device=device)
+        hit_slots = torch.empty((n,), dtype=torch.int32, device=device)
+        op_q4_0_gpu_cache_lookup(flat, cache_tags, cold_ids, hit_slots, V, num_sets)
+        staged_qs = torch.zeros((total_rows, H // 2), dtype=torch.uint8, device=device)
+        staged_sc = torch.zeros((total_rows, H // 16), dtype=torch.uint8, device=device)
+        for i in range(n):
+            cid = int(cold_ids[i].item())
+            if cid >= 0:
+                staged_qs[i].copy_(full_qs[cid])
+                staged_sc[i].copy_(full_sc[cid])
+        out = torch.empty((n, H), dtype=torch.bfloat16, device=device)
+        op_q4_0_hybrid_embed_dequant_bf16(cache_qs, cache_sc, staged_qs, staged_sc, hit_slots, cold_ids, out, slots)
+        op_q4_0_gpu_cache_insert(cold_ids, staged_qs, staged_sc, cache_qs, cache_sc, cache_tags, cache_rr, n, H, num_sets)
+        ref = q4_0_embedding(
+            full_qs.view(torch.int32).reshape(-1),
+            full_sc.view(torch.float16).reshape(-1),
+            flat,
+            vocab_size=V,
+            hidden_size=H,
+        )
+        assert (out - ref).abs().max().item() == 0.0
+        return int((hit_slots >= 0).sum().item()), int((cold_ids[:n] >= 0).sum().item()), cold_ids
+
+    b1 = torch.tensor([0, 7, 7, -1, V, 100, 100, 200, 300, 400, 500, 600], dtype=torch.int32, device=device)
+    h1, m1, c1 = run_step(b1, 16)
+    assert h1 == 0 and m1 == 10 and (c1[12:] == -1).all()
+
+    h2, m2, c2 = run_step(b1, 16)
+    assert h2 == 10 and m2 == 0 and (c2 == -1).all()
+
+    for _ in range(10):
+        run_step(torch.randint(-2, V + 2, (256,), dtype=torch.int64, device=device), 256)
+
+    g_ids = torch.tensor([0, 7, 100, 200, 300], dtype=torch.int32, device=device)
+    run_step(g_ids, 6)
+    g_cold = torch.empty((6,), dtype=torch.int64, device=device)
+    g_hits = torch.empty((5,), dtype=torch.int32, device=device)
+    g_sq = torch.zeros((6, H // 2), dtype=torch.uint8, device=device)
+    g_ss = torch.zeros((6, H // 16), dtype=torch.uint8, device=device)
+    g_out = torch.empty((5, H), dtype=torch.bfloat16, device=device)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        op_q4_0_gpu_cache_lookup(g_ids, cache_tags, g_cold, g_hits, V, num_sets)
+        op_q4_0_hybrid_embed_dequant_bf16(cache_qs, cache_sc, g_sq, g_ss, g_hits, g_cold, g_out, slots)
+        op_q4_0_gpu_cache_insert(g_cold, g_sq, g_ss, cache_qs, cache_sc, cache_tags, cache_rr, 5, H, num_sets)
+    g.replay()
+    torch.cuda.synchronize()
+    ref_g = q4_0_embedding(
+        full_qs.view(torch.int32).reshape(-1),
+        full_sc.view(torch.float16).reshape(-1),
+        g_ids,
+        vocab_size=V,
+        hidden_size=H,
+    )
+    assert (g_out - ref_g).abs().max().item() == 0.0
+    assert (g_cold == -1).all()

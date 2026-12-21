@@ -134,6 +134,20 @@ class Inkling2MiniParameters(RecipeParameters):
         ),
     )
 
+    embed_gpu_cache_slots: int = param(
+        0,
+        flag="--embed-gpu-cache-slots",
+        group="advanced options",
+        metavar="SLOTS",
+        value_type=int,
+        min_value=0,
+        scope=ParameterScope.COMBINE,
+        help=(
+            "4-way set-associative GPU-resident Q4_0 embedding cache slots in front of --offload-embed-disk "
+            "(0 = off, or power of 2 >= 4; e.g. 16384 = 20.3 MiB VRAM, saves ~227 MiB vs full resident)"
+        ),
+    )
+
     draft_kv_mode: str = param(
         "paged",
         flag="--draft-kv-mode",
@@ -232,6 +246,12 @@ class Inkling2MiniParameters(RecipeParameters):
             raise UsageError(
                 f"unsupported --moe-b4-m2-imad {resolved.moe_b4_m2_imad!r}; expected 0 or 100"
             )
+        if int(resolved.embed_gpu_cache_slots) != 0:
+            if not resolved.offload_embed_disk:
+                raise UsageError("--embed-gpu-cache-slots requires --offload-embed-disk")
+            s = int(resolved.embed_gpu_cache_slots)
+            if s < 4 or (s & (s - 1)) != 0:
+                raise UsageError(f"--embed-gpu-cache-slots must be 0 or a power of 2 >= 4, got {s}")
         if resolved.draft_kv_mode not in DRAFT_KV_MODES:
             raise UsageError(
                 f"unsupported --draft-kv-mode {resolved.draft_kv_mode!r}; expected one of {DRAFT_KV_MODES}"
@@ -776,6 +796,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
     moe_layout = config.parameters.moe_weight_layout
     moe_b4_m2_imad = int(config.parameters.moe_b4_m2_imad)
     offload_embed_disk = bool(config.parameters.offload_embed_disk)
+    embed_gpu_cache_slots = int(config.parameters.embed_gpu_cache_slots)
     draft_kv_mode = str(config.parameters.draft_kv_mode)
     draft_global_ring_len = int(config.parameters.draft_global_ring_len)
 
@@ -871,6 +892,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 dspark=dspark_enabled,
                 host_allocator=None if core_storage is None else core_storage.host_allocate,
                 core_data=weights.embed_core_data,
+                gpu_cache_slots=embed_gpu_cache_slots,
             )
 
         vision_inputs = vision_prefill = vision_state = None
@@ -936,6 +958,8 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         identity_payload["moe_b4_m2_imad"] = int(weights.moe_b4_m2_imad)
     if offload_embed_disk:
         identity_payload["offload_embed_disk"] = True
+        if embed_gpu_cache_slots > 0:
+            identity_payload["embed_gpu_cache_slots"] = embed_gpu_cache_slots
     if draft_kv_mode != "paged":
         identity_payload["draft_kv_mode"] = draft_kv_mode
         if draft_kv_mode == "ring_all":
@@ -1265,6 +1289,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
         **(
             {}
+            if disk_embed is None or disk_embed.gpu_cache is None
+            else {
+                "embed_gpu_cache_slots": disk_embed.gpu_cache.slots,
+                "embed_gpu_cache_bytes": disk_embed.gpu_cache.nbytes,
+            }
+        ),
+        **(
+            {}
             if tailskip_cutoff is None
             else {
                 "tailskip_mode": config.tailskip,
@@ -1280,19 +1312,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
         *[t for enc in vision_owners for t in enc.scratch_tensors()],
         *(() if vision_inputs is None else (vision_inputs.vision_pixel_values,)),
         *(() if vision_state is None else (vision_state.arena,)),
-        *(
-            ()
-            if disk_embed is None
-            else (
-                disk_embed.stage0.staged_qs,
-                disk_embed.stage0.staged_scales,
-                *(
-                    ()
-                    if disk_embed.stage1 is None
-                    else (disk_embed.stage1.staged_qs, disk_embed.stage1.staged_scales)
-                ),
-            )
-        ),
+        *(() if disk_embed is None else disk_embed.zero_tensors()),
     ]
     rebuild_components = ["unembed", "embed_norm", "final_norm", "output_query", "cross_pass_queries_t"]
     if weights.embed is not None:
