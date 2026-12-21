@@ -809,7 +809,7 @@ struct PrefillV35SmemLayout {
     } raw[2];
 };
 
-template <int G, int WARPS, int BK, int MIN_BLOCKS>
+template <int G, int WARPS, int BK, int MIN_BLOCKS, bool IS_RING = false>
 __launch_bounds__(WARPS * 32, MIN_BLOCKS)
 __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     const __nv_bfloat16 * __restrict__ q_in,      // [T, H_q, 128]
@@ -932,20 +932,28 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
     for (int nb = 0; nb < 16; ++nb) o_acc[nb] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     constexpr int N_HW = WARPS * 2;
-    int inner_kb = (ring_len > 0 && k_start < k_end) ? (k_start % ring_len) : 0;
+    int inner_kb = (IS_RING && k_start < k_end) ? (k_start % ring_len) : 0;
 
     auto issue_kv_2s = [&](int kb_t, int inner_t, int st) {
         const int b_cur = (int)blockIdx.z;
         const int32_t * pt = page_table + (int64_t)b_cur * max_pages;
-        const bool same_page = (ring_len == 0) && (((kb_t & (PAGE_TOKENS - 1)) + BK) <= PAGE_TOKENS);
-        const int64_t uni_outer = (ring_len > 0) ? (int64_t)state_rows[b_cur] : (same_page ? (int64_t)__ldg(pt + (kb_t >> 7)) : 0);
+        const bool same_page = (!IS_RING) && (((kb_t & (PAGE_TOKENS - 1)) + BK) <= PAGE_TOKENS);
+        const int64_t uni_outer = IS_RING ? (int64_t)state_rows[b_cur] : (same_page ? (int64_t)__ldg(pt + (kb_t >> 7)) : 0);
         const int pg_inner0 = kb_t & (PAGE_TOKENS - 1);
         auto & rs = sm.raw[st];
         auto slot_offset = [&](int ki, int & ip_out, int64_t & outer_out) {
-            const int p = kb_t + ki;
-            if (ring_len > 0) { outer_out = uni_outer; ip_out = inner_t + ki; if (ip_out >= ring_len) ip_out -= ring_len; }
-            else if (same_page) { outer_out = uni_outer; ip_out = pg_inner0 + ki; }
-            else { outer_out = (int64_t)__ldg(pt + (p >> 7)); ip_out = p & (PAGE_TOKENS - 1); }
+            if constexpr (IS_RING) {
+                outer_out = uni_outer;
+                ip_out = inner_t + ki;
+                if (ip_out >= ring_len) ip_out -= ring_len;
+            } else if (same_page) {
+                outer_out = uni_outer;
+                ip_out = pg_inner0 + ki;
+            } else {
+                const int p = kb_t + ki;
+                outer_out = (int64_t)__ldg(pt + (p >> 7));
+                ip_out = p & (PAGE_TOKENS - 1);
+            }
         };
 #pragma unroll 1
         for (int idx = threadIdx.x; idx < BK * 4; idx += CTA_THR) {
@@ -995,7 +1003,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
 
         if (kb + BK < k_end) {
             int inner_next = inner_kb;
-            if (ring_len > 0) {
+            if constexpr (IS_RING) {
                 inner_next += BK;
                 while (inner_next >= ring_len) inner_next -= ring_len;
             }
@@ -1227,7 +1235,7 @@ __global__ void inkling2_attn_prefill_k4v8_v35_kernel(
             pa3[ksub] = pack_f16x2_rn(s2[ksub * 2 + 1], s3[ksub * 2 + 1]);
         }
 
-        if (ring_len > 0) {
+        if constexpr (IS_RING) {
             inner_kb += BK;
             while (inner_kb >= ring_len) inner_kb -= ring_len;
         }

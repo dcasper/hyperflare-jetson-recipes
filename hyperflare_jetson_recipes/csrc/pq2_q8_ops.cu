@@ -4279,32 +4279,43 @@ __global__ void fused_dflash_block_attn_merge_bf16_kernel(
 
         float scores[16];
         float max_s = -1e30f;
-        for (int kj = 0; kj < blk; ++kj) {
-            float dot = q0 * __bfloat162float(sm_k[kj][lane     ])
-                      + q1 * __bfloat162float(sm_k[kj][lane + 32])
-                      + q2 * __bfloat162float(sm_k[kj][lane + 64])
-                      + q3 * __bfloat162float(sm_k[kj][lane + 96]);
-            dot = warp_reduce_sum(dot);
-            scores[kj] = dot;
-            if (dot > max_s) max_s = dot;
+#pragma unroll
+        for (int kj = 0; kj < 16; ++kj) {
+            if (kj < blk) {
+                float dot = q0 * __bfloat162float(sm_k[kj][lane     ])
+                          + q1 * __bfloat162float(sm_k[kj][lane + 32])
+                          + q2 * __bfloat162float(sm_k[kj][lane + 64])
+                          + q3 * __bfloat162float(sm_k[kj][lane + 96]);
+                dot = warp_reduce_sum(dot);
+                scores[kj] = dot;
+                if (dot > max_s) max_s = dot;
+            } else {
+                scores[kj] = 0.0f;
+            }
         }
 
         float sum_exp = 0.0f;
-        for (int kj = 0; kj < blk; ++kj) {
-            const float ex = expf(scores[kj] - max_s);
-            scores[kj] = ex;
-            sum_exp += ex;
+#pragma unroll
+        for (int kj = 0; kj < 16; ++kj) {
+            if (kj < blk) {
+                const float ex = expf(scores[kj] - max_s);
+                scores[kj] = ex;
+                sum_exp += ex;
+            }
         }
         const float inv_sum = 1.0f / sum_exp;
         const float lse_blk = max_s + logf(sum_exp);
 
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-        for (int kj = 0; kj < blk; ++kj) {
-            const float p = scores[kj] * inv_sum;
-            o0 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane     ]), o0);
-            o1 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 32]), o1);
-            o2 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 64]), o2);
-            o3 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 96]), o3);
+#pragma unroll
+        for (int kj = 0; kj < 16; ++kj) {
+            if (kj < blk) {
+                const float p = scores[kj] * inv_sum;
+                o0 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane     ]), o0);
+                o1 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 32]), o1);
+                o2 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 64]), o2);
+                o3 = __fmaf_rn(p, __bfloat162float(sm_v[kj][lane + 96]), o3);
+            }
         }
 
         float w_ctx = 0.0f;
@@ -4709,7 +4720,15 @@ static inline void launch_q4_hmma_v35_prod(
                 std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
         return;
     }
-    // v7 Zero-Waste Winner: unified 128x128 1x8w st2 mb2 GROUP_M=2 (128 regs, 0 spills, 8.6-8.95 TF across wk/wv/wo_ud/wq_gate!)
+    // v13: 128x192 1x8w st2 mb2 (46.6 KiB SMEM -> 2 CTAs/SM, 96 acc regs, 0 spills) for large N divisible by 192
+    // (e.g. wq_gate N=6144 -> 32 CTAs = 2 full 8-SM waves, 33% fewer input activation reads vs 128x128).
+    if (N >= 3072 && (N % 192) == 0) {
+        run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 192>{},
+                std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
+                std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+        return;
+    }
+    // v7 Zero-Waste Winner: unified 128x128 1x8w st2 mb2 GROUP_M=2 (128 regs, 0 spills, 8.6-8.95 TF across wk/wv/wo_ud!)
     run_cfg(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{},
             std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{},
             std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});

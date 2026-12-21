@@ -3450,35 +3450,31 @@ void inkling2_attn_prefill_k4v8(
         ? reinterpret_cast<const __nv_bfloat16 *>(qg_gate_opt->data_ptr())
         : nullptr;
 
-    // v11 Prefill K4V8 Flash-Attention:
+    // v13 Prefill K4V8 Flash-Attention:
+    //   - Specializes IS_RING (Paged vs Ring KV) to strip ring branches from all 48 paged target layers.
     //   - max_q_len <= 128 (tail prefill): W=4, BK=32 (49.7 KiB -> 2 CTAs/SM, 2x CTAs, -20%..-45% faster!)
     //   - max_q_len >  128 (bulk prefill): W=8, BK=64 (98.9 KiB -> 1 CTA/SM, halves K/V DRAM reads & dequant!)
+    auto launch_prefill = [&](auto w_tag, auto bk_tag, auto mb_tag) {
+        constexpr int W = decltype(w_tag)::value;
+        constexpr int BK = decltype(bk_tag)::value;
+        constexpr int MB = decltype(mb_tag)::value;
+        constexpr int Q_ROWS = W * 16;
+        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
+        constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
+        auto kern = (ring_len > 0)
+            ? inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, MB, true>
+            : inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, MB, false>;
+        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
+        kern<<<grid, W * 32, SMEM, stream>>>(
+            qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
+            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
+            (int)window_size, rel_extent, (float)qk_scale, qgp
+        );
+    };
     if (max_q_len > 128) {
-        constexpr int W = 8;
-        constexpr int BK = 64;
-        constexpr int Q_ROWS = W * 16;
-        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
-        constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
-        auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 1>;
-        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
-        kern<<<grid, W * 32, SMEM, stream>>>(
-            qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
-            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
-            (int)window_size, rel_extent, (float)qk_scale, qgp
-        );
+        launch_prefill(std::integral_constant<int, 8>{}, std::integral_constant<int, 64>{}, std::integral_constant<int, 1>{});
     } else {
-        constexpr int W = 4;
-        constexpr int BK = 32;
-        constexpr int Q_ROWS = W * 16;
-        dim3 grid((unsigned)((total_q_rows + Q_ROWS - 1) / Q_ROWS), (unsigned)H_kv, (unsigned)B);
-        constexpr int SMEM = (int)sizeof(inkling2_sm87::PrefillV35SmemLayout<3, W, BK>);
-        auto kern = inkling2_sm87::inkling2_attn_prefill_k4v8_v35_kernel<3, W, BK, 2>;
-        inkling2_sm87::ensure_dyn_smem_v35(kern, SMEM);
-        kern<<<grid, W * 32, SMEM, stream>>>(
-            qp, rp, rpbp, sp, kc, ksf, vc, srp, stp, lnp, cup, ptp, op,
-            H_q, H_kv, max_pages, (int)ring_len, k_row_stride, ksf_row_stride, v_row_stride, sink_stride,
-            (int)window_size, rel_extent, (float)qk_scale, qgp
-        );
+        launch_prefill(std::integral_constant<int, 4>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 2>{});
     }
 }
 
