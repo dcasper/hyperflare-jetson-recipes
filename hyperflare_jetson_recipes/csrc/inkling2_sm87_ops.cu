@@ -3519,10 +3519,12 @@ void inkling2_attn_verify_k4v8(
     float * pop        = partial_o.data_ptr<float>();
     auto * pmlp        = reinterpret_cast<float2 *>(partial_ml.data_ptr());
 
-    // v11 Production Winner: 2 CTAs/SM (SMEM <= 50.5 KiB, 128 regs, 0 B spills, splits=4 -> 16 CTAs on 8 SMs)
-    // with 2-stage K+V cp.async overlap (ASYNC2) and Auto-TailSkip warp_active / warp_has_v1 early exit.
-    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= 4)
-        ? 4 : (int)num_splits;
+    // v15 SM87 Wave-Exact Split-K (2 CTAs/SM x 8 SMs = 16 concurrent CTAs):
+    //   - H_kv >= 8 (Inkling-2-Mini target): target_splits=2 -> 16 CTAs (1 exact full wave, -0.53..-0.60 ms/step!)
+    //   - H_kv <  8 (DSpark / small GQA):    target_splits=4 -> 16 CTAs
+    const int target_splits = (H_kv >= 8) ? 2 : 4;
+    const int launch_splits = (partial_o.is_contiguous() && partial_ml.is_contiguous() && num_splits >= target_splits)
+        ? target_splits : (int)num_splits;
     auto launch_m7 = [&](auto tag_bq, auto tag_qw, auto tag_kw, auto tag_a2, auto tag_tp) {
         constexpr int BQ = decltype(tag_bq)::value;
         constexpr int QW = decltype(tag_qw)::value;
