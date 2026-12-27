@@ -1,0 +1,249 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Native SM87 (Jetson Orin) CUDA C++ ABI-15 collective kernels for Flare RoceProxy
+ * (works identically over TcpVerbs Ethernet and LiveVerbs RDMA).
+ *
+ * Supports:
+ *   - Point-to-point unicast / masked multicast via KIND_UNICAST_FLAG (0x80000000 | dst_mask)
+ *     so non-destination peers receive ONLY an 8-byte readiness flag with ZERO payload bytes!
+ *   - Simultaneous multi-rank pipeline shift (each rank sends to dst_mask and receives from peer_rank
+ *     in a single ABI-15 barrier, with independent dynamic token counts d_send_m and d_recv_m).
+ */
+
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+namespace {
+
+constexpr int64_t CTRL15_SEQ          = 0x0000;
+constexpr int64_t CTRL15_ERROR        = 0x0008;
+constexpr int64_t CTRL15_SLOT_NBYTES  = 0x0010;
+constexpr int64_t CTRL15_SLOT_KIND    = 0x0018;
+constexpr uint32_t KIND_ONESHOT       = 0u;
+constexpr uint32_t KIND_UNICAST_FLAG  = 0x80000000u;
+constexpr int64_t ROCE_SLOTS          = 2;
+constexpr int64_t ROCE_FLAG_STRIDE    = 128;
+
+__device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t * ptr) {
+    uint64_t val;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_release_sys_u64(uint64_t * ptr, uint64_t val) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_release_sys_u32(uint32_t * ptr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__global__ void roce_sm87_pp_exchange_kernel(
+    const uint8_t * __restrict__ send_ptr,
+    uint8_t * __restrict__ recv_ptr,
+    uint8_t * __restrict__ region,
+    uint64_t * __restrict__ d_seq,
+    const int32_t * __restrict__ d_send_m,
+    const int32_t * __restrict__ d_recv_m,
+    int64_t send_off,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int32_t self_rank,
+    int32_t world_size,
+    int32_t peer_rank,
+    int32_t n_rails,
+    int32_t static_send_bytes,
+    int32_t static_recv_bytes,
+    int32_t row_bytes,
+    int32_t do_send,
+    int32_t do_recv,
+    int32_t dst_mask,
+    uint64_t spin_limit
+) {
+    __shared__ uint64_t s_seq;
+    __shared__ uint32_t s_send_bytes;
+    __shared__ uint32_t s_recv_bytes;
+    __shared__ uint32_t s_kind;
+    __shared__ uint32_t s_timed_out;
+
+    if (threadIdx.x == 0) {
+        uint64_t seq = (*d_seq) + 1;
+        *d_seq = seq;
+        s_seq = seq;
+
+        int32_t sb = static_send_bytes;
+        int32_t rb = static_recv_bytes;
+        uint32_t kind = (dst_mask < 0) ? KIND_ONESHOT : (KIND_UNICAST_FLAG | ((uint32_t)dst_mask & 0xFFFFu));
+
+        if (do_send && d_send_m != nullptr && row_bytes > 0) {
+            int32_t m = *d_send_m;
+            if (m <= 0) {
+                sb = 16;
+                kind = KIND_UNICAST_FLAG; // mask=0 -> send ZERO payload bytes!
+            } else {
+                sb = ((m * row_bytes) + 15) & ~15;
+            }
+        }
+        if (do_recv && d_recv_m != nullptr && row_bytes > 0) {
+            int32_t m = *d_recv_m;
+            rb = (m <= 0) ? 0 : (((m * row_bytes) + 15) & ~15);
+        }
+
+        if (!do_send || sb < 16) sb = 16;
+        if (sb > (int32_t)slot_bytes) sb = (int32_t)slot_bytes;
+        if (!do_recv) rb = 0;
+        if (rb > (int32_t)slot_bytes) rb = (int32_t)slot_bytes;
+
+        s_send_bytes = (uint32_t)sb;
+        s_recv_bytes = (uint32_t)rb;
+        s_kind = kind;
+        s_timed_out = 0;
+    }
+    __syncthreads();
+
+    const uint64_t seq = s_seq;
+    const int64_t slot = (int64_t)(seq & 1ULL);
+    const uint32_t send_nbytes = s_send_bytes;
+    const uint32_t recv_nbytes = s_recv_bytes;
+
+    // 1. Stage payload into pinned host send[slot]
+    uint8_t * stage_dst = region + send_off + slot * slot_bytes;
+    if (do_send && send_ptr != nullptr && (s_kind != KIND_UNICAST_FLAG)) {
+        int n_vec = (int)(send_nbytes >> 4);
+        const uint4 * src_v = reinterpret_cast<const uint4 *>(send_ptr);
+        uint4 * dst_v = reinterpret_cast<uint4 *>(stage_dst);
+        for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            dst_v[i] = src_v[i];
+        }
+    } else if (threadIdx.x == 0) {
+        reinterpret_cast<uint4 *>(stage_dst)[0] = make_uint4(0, 0, 0, 0);
+    }
+
+    __syncthreads();
+
+    // 2. Fence + ring ABI-15 doorbell for CPU proxy thread
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        uint8_t * ctrl = region + ctrl_off;
+        st_release_sys_u32(reinterpret_cast<uint32_t *>(ctrl + CTRL15_SLOT_NBYTES + slot * 4), send_nbytes);
+        st_release_sys_u32(reinterpret_cast<uint32_t *>(ctrl + CTRL15_SLOT_KIND + slot * 4), s_kind);
+        __threadfence_system();
+        st_release_sys_u64(reinterpret_cast<uint64_t *>(ctrl + CTRL15_SEQ), seq);
+
+        // 3. Spin on ALL peers readiness flags so ping-pong slots never race
+        for (int p = 0; p < world_size; ++p) {
+            if (p == self_rank) continue;
+            for (int r = 0; r < n_rails; ++r) {
+                const uint64_t * flag_ptr = reinterpret_cast<const uint64_t *>(
+                    region + flag_off + ((int64_t)p * ROCE_SLOTS + slot) * (int64_t)n_rails * ROCE_FLAG_STRIDE
+                    + (int64_t)r * ROCE_FLAG_STRIDE
+                );
+                uint64_t spins = 0;
+                while (ld_acquire_sys_u64(flag_ptr) < seq) {
+                    if (++spins >= spin_limit) {
+                        st_release_sys_u64(reinterpret_cast<uint64_t *>(ctrl + CTRL15_ERROR), seq);
+                        s_timed_out = 1;
+                        break;
+                    }
+                }
+                if (s_timed_out) break;
+            }
+            if (s_timed_out) break;
+        }
+    }
+    __syncthreads();
+
+    // 4. Copy peer payload from pinned host recv[peer][slot] into GPU output tensor
+    if (!s_timed_out && do_recv && recv_ptr != nullptr && recv_nbytes > 0) {
+        const uint8_t * peer_src = region + recv_off + ((int64_t)peer_rank * ROCE_SLOTS + slot) * slot_bytes;
+        int n_vec = (int)(recv_nbytes >> 4);
+        const uint4 * src_v = reinterpret_cast<const uint4 *>(peer_src);
+        uint4 * dst_v = reinterpret_cast<uint4 *>(recv_ptr);
+        for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
+            dst_v[i] = src_v[i];
+        }
+    }
+}
+
+void roce_sm87_pp_exchange(
+    c10::optional<torch::Tensor> send_tensor,
+    c10::optional<torch::Tensor> recv_tensor,
+    int64_t region_ptr,
+    torch::Tensor d_seq,
+    c10::optional<torch::Tensor> d_send_m,
+    c10::optional<torch::Tensor> d_recv_m,
+    int64_t send_off,
+    int64_t recv_off,
+    int64_t flag_off,
+    int64_t ctrl_off,
+    int64_t slot_bytes,
+    int64_t self_rank,
+    int64_t world_size,
+    int64_t peer_rank,
+    int64_t n_rails,
+    int64_t static_send_bytes,
+    int64_t static_recv_bytes,
+    int64_t row_bytes,
+    int64_t dst_mask,
+    int64_t spin_limit
+) {
+    const uint8_t * s_ptr = send_tensor.has_value()
+        ? reinterpret_cast<const uint8_t *>(send_tensor->data_ptr())
+        : nullptr;
+    uint8_t * r_ptr = recv_tensor.has_value()
+        ? reinterpret_cast<uint8_t *>(recv_tensor->data_ptr())
+        : nullptr;
+    const int32_t * sm_ptr = d_send_m.has_value() ? d_send_m->data_ptr<int32_t>() : nullptr;
+    const int32_t * rm_ptr = d_recv_m.has_value() ? d_recv_m->data_ptr<int32_t>() : nullptr;
+
+    void * dev_region = nullptr;
+    cudaError_t err = cudaHostGetDevicePointer(&dev_region, reinterpret_cast<void *>(region_ptr), 0);
+    uint8_t * region_dev_ptr = (err == cudaSuccess && dev_region != nullptr)
+        ? reinterpret_cast<uint8_t *>(dev_region)
+        : reinterpret_cast<uint8_t *>(region_ptr);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+    }
+
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    roce_sm87_pp_exchange_kernel<<<1, 256, 0, stream>>>(
+        s_ptr,
+        r_ptr,
+        region_dev_ptr,
+        reinterpret_cast<uint64_t *>(d_seq.data_ptr()),
+        sm_ptr,
+        rm_ptr,
+        send_off,
+        recv_off,
+        flag_off,
+        ctrl_off,
+        slot_bytes,
+        (int32_t)self_rank,
+        (int32_t)world_size,
+        (int32_t)peer_rank,
+        (int32_t)n_rails,
+        (int32_t)static_send_bytes,
+        (int32_t)static_recv_bytes,
+        (int32_t)row_bytes,
+        send_tensor.has_value() ? 1 : 0,
+        recv_tensor.has_value() ? 1 : 0,
+        (int32_t)dst_mask,
+        (uint64_t)spin_limit
+    );
+}
+
+} // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("pp_exchange", &roce_sm87_pp_exchange,
+          "SM87 ABI-15 CUDA-graph-capturable unicast/pipeline exchange");
+}

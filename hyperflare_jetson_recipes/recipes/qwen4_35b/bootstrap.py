@@ -1,0 +1,647 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepare and export multi-rank PP=2 / PP=3 Qwen4-35B-A3B on Jetson SM87 (+ Disk PLE + Native MTP)."""
+
+from __future__ import annotations
+
+import os
+
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+from ignition.components.capacity import (
+    batch_capacities,
+    request_capacity,
+    speculative_shapes,
+    speculative_token_capacity,
+)
+from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
+from ignition.components.state_transfer import StateCommands
+from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
+from ignition.preparation.bootstrap import BasePreparationConfig
+from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
+from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.execution import GraphSignature
+from ignition.preparation.frontend import prepare_frontend
+from ignition.preparation.host_memory import release_unused
+from ignition.preparation.model import PreparedModel
+from ignition.preparation.rebuild_manifest import declare_weights
+from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
+from ignition.progress import phase
+
+from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
+from hyperflare_jetson_recipes.components.nvfp4_moe import NVFP4Workspace
+from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
+from hyperflare_jetson_recipes.components.roce_sm87 import SM87PPBridge
+from hyperflare_jetson_recipes.components.runtime_helpers import (
+    BatchInputs,
+    PreparedBatch,
+    PreparedGeneration,
+    PreparedMaintenance,
+    PreparedResume,
+    SingleTableBatchInputs,
+    _JetsonPreparedSampling,
+)
+from hyperflare_jetson_recipes.components.speculation import SpeculativeRngState
+from hyperflare_jetson_recipes.recipes.inkling2_mini_nvfp4.dspark_pp import (
+    PreparedPeerGeneration,
+    PreparedPeerResume,
+)
+from hyperflare_jetson_recipes.recipes.ternary_bonsai.tokenizer_export import materialize_gguf_frontend_assets
+
+from .config import PAGE_TOKENS, find_main_gguf, load_config
+from .contract import prepare_contract
+from .decoder import PreparedQwen4Decoder
+from .disk_ple import DiskPLECoreData, DiskPLEState
+from .mtp import (
+    PreparedQwen4MTP,
+    PreparedQwen4MTPRound,
+    PreparedQwen4PeerMTPRound,
+    PreparedQwen4SpeculativePrefill,
+)
+from .pool import ShardedQwen4Pool, continuation_layout, page_bytes
+from .weights import Qwen4Weights
+
+
+@dataclass(frozen=True)
+class Qwen4Parameters(RecipeParameters):
+    moe_quant: str = param(
+        "auto",
+        flag="--moe-quant",
+        group="advanced options",
+        metavar="MODE",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="MoE expert packing format: auto (q2 for PP=2, nvfp4+q3 for PP=3), q2, q3, or nvfp4",
+    )
+    ple_dir: str = param(
+        "auto",
+        flag="--ple-dir",
+        group="advanced options",
+        metavar="DIR",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="Directory with converted FP8 PLE/Engram (meta.json + engram_fp8.bin); 'off' disables PLE",
+    )
+    mtp_quant: str = param(
+        "auto",
+        flag="--mtp-quant",
+        group="advanced options",
+        metavar="MODE",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="MoE packing format for blk.40 MTP drafter on Rank 0: auto (nvfp4 for PP=3, q3 for PP=2), q2, q3, or nvfp4",
+    )
+
+    def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Qwen4Parameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        assert isinstance(resolved, Qwen4Parameters)
+        return resolved
+
+
+def _default_parameters() -> Qwen4Parameters:
+    from .recipe import RECIPE
+    return RECIPE.parameters
+
+
+@dataclass(frozen=True)
+class PreparationConfig(BasePreparationConfig):
+    parameters: Qwen4Parameters = field(default_factory=_default_parameters)
+    device: int = 0
+    minimum_pages: int = 8
+    hub_cache: Path | None = None
+
+    @property
+    def mtp(self) -> bool:
+        return self.parameters.speculation is not None
+
+    @property
+    def speculative_shapes(self):
+        return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
+
+    @property
+    def completion_token_capacity(self) -> int:
+        return max((w for _, w in self.speculative_shapes), default=1) if self.mtp else 1
+
+
+@with_autotune_effort
+@torch.no_grad()
+def prepare(
+    snapshot,
+    config: PreparationConfig,
+    *,
+    rank: int = 0,
+    group=None,
+    progress=None,
+    core_storage=None,
+):
+    from .recipe import RECIPE
+
+    world_size = len(config.devices) if group is None else dist.get_world_size(group)
+    if world_size not in (2, 3):
+        raise ValueError(f"qwen4_35b requires 2 or 3 ranks, got {world_size}")
+
+    snapshot = Path(snapshot).resolve()
+    device = torch.device("cuda", config.device)
+    torch.cuda.set_device(device)
+
+    transient_ctx = nullcontext if core_storage is None else core_storage.transient
+    warm = _warmup_stream(device)
+    _seed_warmup_workspaces(warm, device)
+
+    cfg = load_config(snapshot)
+    mtp_enabled = bool(config.mtp and cfg.nextn_layers > 0)
+    mtp_quant_req = str(config.parameters.mtp_quant).lower()
+    mtp_quant = ("nvfp4" if world_size == 3 else "q3") if mtp_quant_req == "auto" else mtp_quant_req
+    qm_req = str(config.parameters.moe_quant).lower()
+    if qm_req == "auto":
+        if world_size == 2:
+            quant_mode_by_layer = {i: "q2" for i in range(cfg.layers)}
+        elif mtp_enabled:
+            # PP=3 + MTP: R0 owns 0..10 (2 NVFP4 + 9 Q3 + blk.40 Q2 ~= 5.08 GiB),
+            #             R1 owns 11..24 (4 NVFP4 + 10 Q3 ~= 5.57 GiB),
+            #             R2 owns 25..39 (15 Q3 ~= 5.49 GiB). ZERO 2-bit trunk layers!
+            nvfp4_set = {0, 1, 11, 12, 13, 14}
+            quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
+        else:
+            nvfp4_set = {0, 1, 2, 3, 12, 13, 14, 15, 26, 27}
+            quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
+        default_qm = "q2" if world_size == 2 else ("nvfp4x6+q3" if mtp_enabled else "nvfp4+q3")
+    else:
+        default_qm = qm_req
+        quant_mode_by_layer = {i: default_qm for i in range(cfg.layers)}
+
+    with phase(progress, f"Load Qwen4-35B-A3B ({default_qm}{'+mtp' if mtp_enabled else ''}) rank {rank}/{world_size} weights"), transient_ctx():
+        weights = Qwen4Weights.load(
+            snapshot, device,
+            rank=rank, world_size=world_size,
+            quant_mode_by_layer=quant_mode_by_layer,
+            load_mtp=mtp_enabled,
+            mtp_quant_mode=mtp_quant,
+        )
+        torch.cuda.synchronize(device)
+    if mtp_enabled and rank == 0 and weights.mtp is None:
+        raise ValueError("MTP enabled, but checkpoint has no blk.40 nextn weights")
+    torch.cuda.empty_cache()
+    release_unused()
+
+    roce_max_tokens = cfg.hc_count * min(config.prefill_chunk_size, 512)
+    with phase(progress, "Initialize SM87 PP TCP/RoCE transport"):
+        roce_runtime = create_roce_runtime(
+            group,
+            device,
+            max_tokens=roce_max_tokens,
+            pipe_tokens=128,
+            hidden_size=cfg.hidden,
+            gather_bytes=64,
+            core_storage=core_storage,
+        )
+        bridge = SM87PPBridge(roce_runtime)
+
+    effective_context = min(config.context, cfg.context_length)
+    blocks = (effective_context + PAGE_TOKENS - 1) // PAGE_TOKENS
+    slots = request_capacity(config.max_active)
+    layout = continuation_layout(cfg, rank=rank, world_size=world_size, mtp=mtp_enabled)
+    max_row_bytes = max(
+        continuation_layout(cfg, rank=r, world_size=world_size, mtp=mtp_enabled).row_bytes
+        for r in range(world_size)
+    )
+    snapshots = max(1, config.snapshot_budget_bytes // max_row_bytes)
+    state_rows = slots + snapshots
+
+    pages = config.minimum_pages
+    total_memory = torch.cuda.mem_get_info(device)[1]
+    bytes_per_page = page_bytes(cfg, rank=rank, world_size=world_size, mtp=mtp_enabled)
+
+    kv_va_budget = total_memory
+    row_va_budget = total_memory
+    if core_storage is not None:
+        remaining_va = (core_storage.DEVICE_BASE + core_storage.RESERVATION_BYTES) - core_storage._device_cursor
+        if remaining_va < 2 * total_memory:
+            usable_va = max(0, remaining_va - (512 << 20))
+            kv_va_budget = min(total_memory, (usable_va * 3) // 4)
+            row_va_budget = min(total_memory, usable_va // 4)
+
+    spec_shapes = config.speculative_shapes if mtp_enabled else ()
+    max_spec_tokens = max((b * w for b, w in spec_shapes), default=0)
+    completion_tokens = config.completion_token_capacity
+
+    with phase(progress, "Allocate sharded GDN + K4V8 KV pool"):
+        pool = ShardedQwen4Pool.for_model(
+            cfg,
+            state_rows + 1,
+            pages,
+            device,
+            rank=rank,
+            world_size=world_size,
+            mtp=mtp_enabled,
+            storage=core_storage,
+            maximum_pages=max(pages, kv_va_budget // bytes_per_page),
+            maximum_rows=max(state_rows + 1, row_va_budget // layout.row_bytes),
+            backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
+        )
+        requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
+        max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
+        inputs_cls = BatchInputs if mtp_enabled else SingleTableBatchInputs
+        inputs = inputs_cls.allocate(max_tokens, blocks, device, capacity=slots)
+        admission = AdmissionBuffers.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
+        commands = StateCommands.allocate(device, capacity=slots)
+        completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_tokens), device=device)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+
+        spec_rng = None
+        draft_generation = None
+        draft_offset = None
+        if mtp_enabled and rank == 0:
+            spec_rng = SpeculativeRngState.allocate(device, capacity=slots)
+            draft_generation = torch.zeros_like(requests.generation)
+            draft_offset = torch.zeros_like(requests.generation)
+
+        disk_ple: DiskPLEState | None = None
+        ple_req = str(config.parameters.ple_dir).strip()
+        if ple_req.lower() != "off" and cfg.ple_layers:
+            ple_env = os.environ.get("QWEN4_PLE_DIR", "").strip()
+            ple_meta_dir = (Path(ple_env) if ple_env else (Path(snapshot.directory).parent / "qwen4-ple-fp8")) if ple_req == "auto" else Path(ple_req)
+            ple_core_data = (
+                DiskPLECoreData.from_meta_dir(ple_meta_dir, cfg, world_size=world_size)
+                if rank == 0
+                else None
+            )
+            disk_ple = DiskPLEState.allocate(
+                cfg,
+                rank=rank,
+                max_tokens=max_tokens,
+                device=device,
+                frame=frame,
+                global_scale=ple_core_data.global_scale if ple_core_data is not None else (2.0 / 448.0),
+                ple_rows=ple_core_data.ple_rows if ple_core_data is not None else 160_003_584,
+                host_allocator=None if core_storage is None else core_storage.host_allocate,
+                core_data=ple_core_data,
+            )
+        if core_storage is not None:
+            core_storage.seal_low_window()
+
+        ws_tokens = max(min(config.prefill_chunk_size, 512), slots, max_spec_tokens)
+        q4_ws = PTQ1Workspace(
+            device,
+            max_tokens=max(ws_tokens * cfg.hc_count, ws_tokens),
+            max_k=max(cfg.hidden * cfg.hc_count, cfg.num_heads * cfg.head_dim, cfg.ssm_inner_size),
+            max_dequant_elems=1024 * 1024,
+        )
+        nv_ws = NVFP4Workspace(
+            device,
+            max_tokens=ws_tokens,
+            hidden=cfg.hidden,
+            intermediate=cfg.expert_intermediate,
+            topk=cfg.experts_per_token,
+            num_experts=cfg.num_experts,
+        )
+        fi_ws = FA2SM87Workspace(device, float_bytes=(8 << 20), int_bytes=(2 << 20))
+
+    identity_payload = {
+        "architecture": cfg.architecture,
+        "name": cfg.name,
+        "world_size": world_size,
+        "moe_quant": default_qm,
+        "ple": disk_ple is not None,
+        "mtp": mtp_enabled,
+        "mtp_quant": mtp_quant if mtp_enabled else "",
+        "spec_shapes": list(spec_shapes),
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "contract": f"qwen4_35b.sm87.pp{world_size}.v3",
+    }
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+
+    session = RecordedPreparationSession(
+        compile_workers=config.compile_workers,
+        autotune_effort=config.autotune_effort,
+        lock_gpu_clocks=config.lock_gpu_clocks,
+        device=device,
+        checkpoint=identity,
+        workload_schema=f"qwen4_35b_pp{world_size}{'_mtp' if mtp_enabled else ''}",
+        numerical_policy="default",
+        headroom_bytes=config.headroom_bytes,
+        benchmark_storage=core_storage,
+    )
+    session.__enter__()
+
+    buffers = dict(
+        inputs.buffers(),
+        **commands.buffers(),
+        **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+        state_pool=pool.backing,
+        memory_capacity=pool.memory_capacity,
+        request_pending_token=requests.pending_token,
+        sampling_grammar_mask=requests.grammar_mask,
+        frame_index=frame,
+        submission_sequence=sequence,
+        **completion.buffers(),
+        **({} if disk_ple is None else disk_ple.buffers()),
+    )
+
+    if config.prefill_chunk_size >= 1024:
+        prefill_sizes = (128, 512, config.prefill_chunk_size)
+    elif config.prefill_chunk_size >= 512:
+        prefill_sizes = (128, config.prefill_chunk_size)
+    else:
+        prefill_sizes = (config.prefill_chunk_size,)
+    batch_sizes = batch_capacities(config.max_active)
+    forwards, signatures = {}, {}
+    forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+    decode_inputs = tuple(f for f in forward_inputs if f != "token_ids")
+    row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+    graph_modes = (True,) if (mtp_enabled and config.mtp_only) else ((True, False) if mtp_enabled else (False,))
+
+    total_graphs = (
+        len(graph_modes) * (len(prefill_sizes) + len(batch_sizes) * 4)
+        + (len(batch_sizes) if False in graph_modes else 0)
+        + len(spec_shapes)
+    )
+    with phase(progress, f"Construct Qwen4 PP={world_size} graph catalog", total=total_graphs) as stage:
+        def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False):
+            forwards[name] = forward
+            signatures[name] = GraphSignature(kind, rows, tokens_count, tuple(fields), speculation_enabled=enabled)
+            stage.update(advance=1)
+
+        for enabled in graph_modes:
+            suffix = "-no-mtp" if (mtp_enabled and not enabled) else ""
+            mode_prefill_inputs = tuple(f for f in forward_inputs if enabled or f != "draft_page_tables")
+            mode_decode_inputs = tuple(f for f in decode_inputs if enabled or f != "draft_page_tables")
+
+            for capacity in prefill_sizes:
+                decoder = PreparedQwen4Decoder(
+                    weights, pool, bridge, tokens=capacity, rows=1, max_pages=blocks,
+                    mode="prefill", q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device,
+                    disk_ple=disk_ple, sequence=sequence, logits_dtype=torch.bfloat16,
+                )
+                batch = PreparedBatch(inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool)
+                if rank == 0:
+                    gen = PreparedGeneration(
+                        decoder, batch, completion, frame, sequence,
+                        vocabulary=cfg.vocab_size, device=device, session=session,
+                        logits_dtype=torch.bfloat16, sampling_cls=_JetsonPreparedSampling,
+                    )
+                    if enabled:
+                        absorb = PreparedQwen4MTP(
+                            weights, pool, tokens=capacity, rows=1, max_pages=blocks,
+                            q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device, cache_only=True,
+                        )
+                        gen = PreparedQwen4SpeculativePrefill(gen, absorb, inputs, requests, pool)
+                else:
+                    gen = PreparedPeerGeneration(decoder, batch)
+                add(f"prefill{capacity}{suffix}", gen, "prefill", 1, capacity, mode_prefill_inputs, enabled=enabled)
+
+            if not enabled:
+                for capacity in reversed(batch_sizes):
+                    decoder = PreparedQwen4Decoder(
+                        weights, pool, bridge, tokens=capacity, rows=capacity, max_pages=blocks,
+                        mode="decode", q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device,
+                        disk_ple=disk_ple, sequence=sequence, logits_dtype=torch.bfloat16,
+                    )
+                    batch = PreparedBatch(inputs, requests, rows=capacity, tokens=capacity, mode="decode", pool=pool)
+                    gen = (
+                        PreparedGeneration(
+                            decoder, batch, completion, frame, sequence,
+                            vocabulary=cfg.vocab_size, device=device, session=session,
+                            logits_dtype=torch.bfloat16, sampling_cls=_JetsonPreparedSampling,
+                        )
+                        if rank == 0
+                        else PreparedPeerGeneration(decoder, batch)
+                    )
+                    dec_fields = tuple(f for f in mode_decode_inputs if f != "query_lengths")
+                    add(f"decode{capacity}", gen, "decode", capacity, 1, dec_fields, enabled=False)
+
+            for capacity in reversed(batch_sizes):
+                decoder = PreparedQwen4Decoder(
+                    weights, pool, bridge, tokens=capacity, rows=capacity, max_pages=blocks,
+                    mode="decode", q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device,
+                    disk_ple=disk_ple, sequence=sequence, logits_dtype=torch.bfloat16,
+                )
+                if rank == 0:
+                    resume = PreparedResume(
+                        decoder, requests, pool, inputs, completion, frame, sequence,
+                        rows=capacity, vocabulary=cfg.vocab_size, device=device, session=session,
+                        logits_dtype=torch.bfloat16, sampling_cls=_JetsonPreparedSampling,
+                    )
+                else:
+                    resume = PreparedPeerResume(requests, inputs, rows=capacity)
+                add(f"resume{capacity}{suffix}", resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+
+                for mode in ("init", "restore", "snapshot"):
+                    maint = PreparedMaintenance(
+                        mode, requests, pool, commands, inputs, completion, frame, sequence,
+                        capacity=capacity, admission_buffers=admission, mtp=(enabled and rank == 0),
+                    )
+                    fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                    draft_field = ("draft_page_tables",) if enabled else ()
+                    add(f"{mode}{capacity}{suffix}", maint, mode, capacity, 1, (*fields, "page_tables", *draft_field, *commands.buffers()), enabled=enabled)
+
+        if mtp_enabled:
+            for b, w in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                if rank == 0:
+                    assert spec_rng is not None and draft_generation is not None and draft_offset is not None
+                    op = PreparedQwen4MTPRound(
+                        weights, pool, bridge, requests, inputs, completion, frame, sequence,
+                        batch=b, width=w, max_pages=blocks,
+                        q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                        rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
+                        device=device, session=session, disk_ple=disk_ple,
+                    )
+                else:
+                    op = PreparedQwen4PeerMTPRound(
+                        weights, pool, bridge, requests, inputs, sequence,
+                        batch=b, width=w, max_pages=blocks,
+                        q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                        device=device, disk_ple=disk_ple,
+                    )
+                add(f"speculative{b}x{w}", op, "speculative", b, w, decode_inputs, enabled=True)
+
+    with phase(progress, "Prepare and tune kernels") as stage:
+        if session._recorded_requests:
+            tuning = session.tune(show_progress=progress is not None, console=stage.console)
+        else:
+            session._tune_status = "ready"
+            tuning = {
+                "workload_schema": session._workload_schema,
+                "namespace": session.namespace.to_dict(),
+                "autotune_effort": session.autotune_effort,
+                "requests": 0,
+                "selections": [],
+            }
+
+    if group is not None:
+        dist.barrier(group=group)
+
+    stream = torch.cuda.Stream(device=device)
+    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+    capture_order = tuple(
+        sorted(
+            forwards,
+            key=lambda n: (
+                signatures[n].kind == "prefill",
+                signatures[n].kind == "speculative",
+                signatures[n].batch_capacity * signatures[n].token_capacity,
+                n,
+            ),
+            reverse=True,
+        )
+    )
+
+    with phase(progress, "Warm up Qwen4 SM87 PP kernels", total=len(capture_order)) as stage:
+        with torch.cuda.stream(stream):
+            for name in capture_order:
+                pool.clear_for_preparation()
+                forwards[name]()
+                torch.cuda.synchronize(device)
+                if group is not None:
+                    dist.barrier(group=group)
+                stage.update(advance=1)
+    torch.cuda.empty_cache()
+    release_unused()
+
+    coordinator = CollectivePreparation(group) if group is not None else None
+    graphs, compiled = capture_forwards(
+        forwards,
+        signatures,
+        session=session,
+        device=device,
+        stream=stream,
+        pool=graph_pool,
+        coordinator=coordinator,
+        compile_decoder=False,
+        progress=progress,
+        cache_root=config.kernel_cache,
+        retain_graphs=config.retain_graphs,
+        materialize=pool.clear_for_preparation,
+        warmup_storage=core_storage,
+        capture_names=capture_order,
+        compile_kinds=(),
+    )
+    session.freeze()
+    pool.clear_for_preparation()
+    torch.cuda.synchronize(device)
+    if group is not None:
+        dist.barrier(group=group)
+    release_unused()
+
+    if rank == 0:
+        gguf_path = find_main_gguf(snapshot)
+        asset_dir = gguf_path.parent / ".qwen4-frontend-assets"
+        _, assets_map = materialize_gguf_frontend_assets(gguf_path, asset_dir)
+        tpl_file = asset_dir / "chat_template.jinja"
+        if tpl_file.is_file():
+            tpl = tpl_file.read_text(encoding="utf-8")
+            if "{%- mark -%}" not in tpl:
+                tpl = tpl.replace("{{- '<|im_end|>\\n' -}}", "{{- '<|im_end|>\\n' -}}{%- mark -%}")
+                tpl = tpl.replace("'<|im_end|>\\n' -}}", "'<|im_end|>\\n' -}}{%- mark -%}")
+                tpl = tpl.replace("{{- '<|im_end|>' -}}", "{{- '<|im_end|>' -}}{%- mark -%}")
+                tpl_file.write_text(tpl, encoding="utf-8")
+                assets_map["chat_template"] = {
+                    "path": str(tpl_file),
+                    "sha256": hashlib.sha256(tpl_file.read_bytes()).hexdigest(),
+                }
+        frontend_cfg = prepare_frontend(asset_dir, eos_token_ids=[cfg.eos_token_id])
+    else:
+        assets_map = {}
+        frontend_cfg = {}
+
+    server_config = dict(
+        identity=identity,
+        model_id=cfg.name,
+        max_sequence_tokens=effective_context,
+        prefill_chunk_size=config.prefill_chunk_size,
+        pages=pages,
+        state_rows=state_rows,
+        snapshots=snapshots,
+        page_tokens=PAGE_TOKENS,
+        frontend=frontend_cfg,
+        sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+        assets=assets_map,
+        model_contract=prepare_contract(
+            signatures,
+            buffers,
+            pool,
+            vocabulary=cfg.vocab_size,
+            draft_lag=1 if mtp_enabled else None,
+            embedding_tables=() if disk_ple is None else disk_ple.table_indices,
+        ),
+    )
+
+    if mtp_enabled:
+        server_config.update(
+            speculative_widths=config.speculative_widths,
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active, max(config.speculative_widths), config.speculative_token_capacity
+            ),
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
+
+    free, total = torch.cuda.mem_get_info(device)
+    memory = dict(
+        rank=rank,
+        world_size=world_size,
+        device=config.device,
+        weights_bytes=weights.allocated_bytes,
+        mapped_host_bytes=int(roce_runtime._region.nbytes),
+        offloaded_bytes=0,
+        continuation_bytes=pool.backing.nbytes,
+        state_rows=state_rows,
+        preparation_state_rows=int(pool.memory_capacity[0].item()),
+        preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
+        pages=pages,
+        page_bytes=bytes_per_page,
+        page_tokens=PAGE_TOKENS,
+        kv_bytes=pages * bytes_per_page,
+        completion_output_bytes=completion.nbytes,
+        operator_scratch_bytes=0,
+        graphs=len(graphs),
+        prefill_capacities=prefill_sizes,
+        free_device_bytes=free,
+        total_device_bytes=total,
+        headroom_bytes=config.headroom_bytes,
+        tuning=tuning,
+        compiled_decoder=False,
+        vision_enabled=False,
+    )
+
+    scratch_zero_tensors = [
+        *q4_ws.scratch_tensors(),
+        *nv_ws.scratch_tensors(),
+        *fi_ws.scratch_tensors(),
+        roce_runtime._counters,
+        *([] if disk_ple is None else [disk_ple.staged_weights]),
+    ]
+    rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp")
+
+    return PreparedModel(
+        rebuild_weights=declare_weights(weights, components=rebuild_components, layers=("layers",)),
+        device=config.device,
+        graphs=graphs,
+        buffers=buffers,
+        signatures=signatures,
+        max_active=config.max_active,
+        session=session,
+        server_config=server_config,
+        memory_report=memory,
+        close_resources=(roce_runtime,),
+        core_data=disk_ple if (disk_ple is not None and rank == 0) else None,
+        export_events=None if disk_ple is None else disk_ple.events(),
+        export_zero_ranges=(*completion.zero_ranges(), *storage_ranges(scratch_zero_tensors)),
+        resources=(
+            weights, pool, requests, inputs, admission, commands, completion,
+            q4_ws, nv_ws, fi_ws, roce_runtime, bridge, frame, sequence,
+            *([] if spec_rng is None else [spec_rng, draft_generation, draft_offset]),
+            *([] if disk_ple is None else [disk_ple]),
+            forwards, compiled, stream, graph_pool, session,
+        ),
+    )

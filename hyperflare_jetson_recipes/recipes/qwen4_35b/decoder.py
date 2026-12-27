@@ -1,0 +1,729 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Pipeline-parallel SM87 Qwen4-35B-A3B decoder (Fused HC/Router/SharedExp + GDN + K4V8 FA2 + v6c MoE + PLE)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import torch
+import torch.nn.functional as F
+
+from ignition.preparation.persistent import persistent_copy
+
+from hyperflare_jetson_recipes.components.fa2_sm87 import (
+    FA2SM87PagedAttention,
+    FA2SM87Workspace,
+    op_fused_qk_norm_rope_kv_write_packed_k4v8,
+)
+from hyperflare_jetson_recipes.components.gated_delta_sm87 import GDNSpecRecords, gdn_forward
+from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear
+from hyperflare_jetson_recipes.components.nvfp4_moe import (
+    NVFP4MoE,
+    NVFP4Workspace,
+    qwen4_hc_combine_bf16,
+    qwen4_hc_norm_bf16,
+    qwen4_hc_pack_fp8,
+    qwen4_hc_post_mix_bf16,
+    qwen4_hc_silu_split_bf16,
+    qwen4_hc_unpack_fp8,
+    qwen4_router_topk8_f32,
+    qwen4_sh_gate_add_bf16,
+    qwen4_swiglu_bf16,
+)
+from hyperflare_jetson_recipes.components.pq2_q8_linear import Q4Linear, q4_0_embedding
+from hyperflare_jetson_recipes.components.ptq1_0_linear import (
+    PTQ1Workspace,
+    op_fused_attn_sigmoid_gate_bf16,
+)
+from hyperflare_jetson_recipes.components.roce_sm87 import SM87PPBridge
+from hyperflare_jetson_recipes.components.runtime_helpers import rotary_positions
+
+from .config import PAGE_TOKENS, Qwen4Config, rotary_axes
+from .disk_ple import DiskPLEState
+from .pool import ShardedQwen4Pool, rank_attn_layers
+from .weights import Qwen4LayerWeights, Qwen4Weights
+
+
+def _rms_norm_grouped(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    rrms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return (xf * rrms * weight.float()).to(x.dtype)
+
+
+@dataclass
+class PLEDeferredCommit:
+    """Captured per-row PLE histories for deferred rollback-safe commit after speculative verification."""
+
+    layer_index: int
+    prev_histories: tuple[torch.Tensor, ...]       # per-batch-row [2 + w] int64
+    conv_histories: tuple[torch.Tensor, ...]       # per-batch-row [9 + w, hc*H] bf16
+    state_rows: torch.Tensor                       # [B] int64
+
+
+def commit_ple_deferred(
+    pool: ShardedQwen4Pool,
+    deferred: PLEDeferredCommit | None,
+    emitted_counts: torch.Tensor,
+    hist_len: int,
+) -> None:
+    """Commit only `emitted_counts[bi]` tokens into `ple_prev` and `ple_conv` on Rank 0."""
+    if deferred is None:
+        return
+    ple_prev_all = pool.region(f"layer{deferred.layer_index}.ple_prev")
+    ple_conv_all = pool.region(f"layer{deferred.layer_index}.ple_conv")
+    device = emitted_counts.device
+    prev_offs = torch.arange(2, dtype=torch.int64, device=device)
+    conv_offs = torch.arange(hist_len, dtype=torch.int64, device=device)
+    for bi in range(len(deferred.prev_histories)):
+        row_1d = deferred.state_rows[bi : bi + 1]
+        ec = emitted_counts[bi].to(torch.int64).clamp_min(0)
+        ext_p1 = deferred.prev_histories[bi]
+        max_w = int(ext_p1.shape[0]) - 2
+        ec_c = ec.clamp(0, max_w)
+        ple_prev_all.index_copy_(0, row_1d, ext_p1[ec_c + prev_offs].unsqueeze(0))
+        padded_conv = deferred.conv_histories[bi]
+        ple_conv_all.index_copy_(0, row_1d, padded_conv.index_select(0, ec_c + conv_offs).unsqueeze(0))
+
+
+class _PreparedQwen4Layer:
+    def __init__(
+        self,
+        lw: Qwen4LayerWeights,
+        cfg: Qwen4Config,
+        q4_ws: PTQ1Workspace,
+        nv_ws: NVFP4Workspace,
+        local_attn_idx: int,
+    ):
+        self.w = lw
+        self.kind = lw.kind
+        self.local_attn_idx = local_attn_idx
+
+        def mk_q4(q):
+            return Q4Linear(q.qs, q.scales, q.out_features, q.in_features, workspace=q4_ws, use_hmma_prefill=True)
+
+        self.hc_attn_down_inject = mk_q4(lw.hc_attn_down_inject)
+        self.hc_attn_up = mk_q4(lw.hc_attn_up)
+        self.hc_ffn_down_inject = mk_q4(lw.hc_ffn_down_inject)
+        self.hc_ffn_up = mk_q4(lw.hc_ffn_up)
+        self.ple_key = mk_q4(lw.ple_key) if lw.ple_key is not None else None
+
+        if lw.kind == "linear_attention":
+            assert lw.wqkv_z is not None and lw.ssm_out is not None
+            self.wqkv_z = mk_q4(lw.wqkv_z)
+            self.ssm_out = mk_q4(lw.ssm_out)
+            self.wqkv_gate = None
+            self.attn_out = None
+        else:
+            assert lw.wqkv_gate is not None and lw.attn_out is not None
+            self.wqkv_z = None
+            self.ssm_out = None
+            self.wqkv_gate = mk_q4(lw.wqkv_gate)
+            self.attn_out = mk_q4(lw.attn_out)
+
+        self.moe = NVFP4MoE(
+            lw.w13_q, lw.w13_s, lw.w13_outer,
+            lw.w2_q, lw.w2_s, lw.w2_outer,
+            hidden_size=cfg.hidden,
+            intermediate_size=cfg.expert_intermediate,
+            gate_softcap=0.0,
+            up_softcap=0.0,
+            workspace=nv_ws,
+            quant_mode=lw.quant_mode,
+        )
+        self.sh_gate_up = mk_q4(lw.sh_gate_up)
+        self.sh_down = mk_q4(lw.sh_down)
+
+
+class PreparedQwen4Decoder:
+    """Pipeline-parallel SM87 Qwen4-35B-A3B decoder (PP=1, PP=2, or PP=3 over SM87PPBridge)."""
+
+    def __init__(
+        self,
+        weights: Qwen4Weights,
+        pool: ShardedQwen4Pool,
+        bridge: SM87PPBridge | None,
+        *,
+        tokens: int,
+        rows: int,
+        max_pages: int,
+        mode: str,
+        q4_ws: PTQ1Workspace,
+        nv_ws: NVFP4Workspace,
+        fi_ws: FA2SM87Workspace,
+        device: torch.device,
+        disk_ple: DiskPLEState | None = None,
+        sequence: torch.Tensor | None = None,
+        logits_dtype: torch.dtype = torch.bfloat16,
+    ):
+        self.weights = weights
+        self.config: Qwen4Config = weights.config
+        self.pool = pool
+        self.bridge = bridge
+        self.disk_ple = disk_ple
+        self.sequence = sequence
+        self.rank = weights.rank
+        self.world_size = weights.world_size
+        self.tokens = tokens
+        self.rows = rows
+        self.mode = mode
+        self.device = device
+        self.logits_dtype = logits_dtype
+
+        cfg = self.config
+        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rope_dim, 2, dtype=torch.float32) / cfg.rope_dim))
+        self.inv_freq = persistent_copy(inv_freq.to(device))
+        self.rotary_axes = persistent_copy(rotary_axes(cfg.rotary_sections, cfg.rope_dim // 2).to(device))
+
+        self.lm_head = (
+            Q4Linear(
+                weights.lm_head.qs, weights.lm_head.scales,
+                weights.lm_head.out_features, weights.lm_head.in_features,
+                workspace=q4_ws, use_hmma_prefill=True,
+            )
+            if weights.lm_head is not None
+            else None
+        )
+
+        local_attn = rank_attn_layers(cfg, self.rank, self.world_size, mtp=pool.mtp)
+        self.num_local_attn = len(local_attn)
+        attn_slot = {il: idx for idx, il in enumerate(local_attn)}
+
+        self.micro_chunk = (
+            512
+            if (
+                self.mode == "prefill"
+                and self.rows == 1
+                and self.tokens >= 1024
+                and self.tokens % 512 == 0
+                and self.world_size >= 2
+                and self.weights.head_on_rank0
+            )
+            else self.tokens
+        )
+
+        self.flashinfer_attn = (
+            FA2SM87PagedAttention(
+                num_qo_heads=cfg.num_heads,
+                num_kv_heads=cfg.num_kv_heads,
+                head_dim_qk=cfg.head_dim,
+                head_dim_vo=cfg.head_dim,
+                page_size=PAGE_TOKENS,
+                max_tokens=self.micro_chunk,
+                batch_size=rows,
+                max_pages=max_pages,
+                kv_mode="k4v8_int4",
+                workspace=fi_ws,
+                window_left=-1,
+                sm_scale=1.0 / math.sqrt(cfg.head_dim),
+            )
+            if self.num_local_attn > 0
+            else None
+        )
+
+        self.layers = tuple(
+            _PreparedQwen4Layer(lw, cfg, q4_ws, nv_ws, attn_slot.get(lw.index, -1))
+            for lw in weights.layers
+        )
+
+    def _hc_mix(self, res_hc: torch.Tensor, w_norm: torch.Tensor, down_inj: Q4Linear, up: Q4Linear):
+        cfg = self.config
+        xn_flat = qwen4_hc_norm_bf16(res_hc, w_norm, cfg.rms_norm_eps)
+        lo_inj = down_inj(xn_flat)
+        lo, inject = qwen4_hc_silu_split_bf16(lo_inj, cfg.hc_low_rank, cfg.hc_count)
+        gate = up(lo)
+        mixed = qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count)
+        return mixed, inject
+
+    def _hc_head_mix(self, res_hc: torch.Tensor) -> torch.Tensor:
+        w = self.weights
+        cfg = self.config
+        assert w.hc_head_norm is not None and w.hc_head_down is not None and w.hc_head_up is not None
+        xn_flat = qwen4_hc_norm_bf16(res_hc, w.hc_head_norm, cfg.rms_norm_eps)
+        lo = F.silu(bf16_linear(xn_flat, w.hc_head_down) * (1.0 / float(cfg.hc_count)))
+        gate = bf16_linear(lo, w.hc_head_up)
+        return qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count)
+
+    def _hc_combine(self, res_hc: torch.Tensor, block_out: torch.Tensor, inject: torch.Tensor) -> torch.Tensor:
+        return qwen4_hc_combine_bf16(res_hc, block_out, inject)
+
+    def _apply_ple(
+        self,
+        pl: _PreparedQwen4Layer,
+        res_hc: torch.Tensor,
+        emb_bf16: torch.Tensor,
+        state_rows_i64: torch.Tensor,
+        lengths_i64: torch.Tensor,
+        *,
+        defer_commit: bool,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
+        cfg = self.config
+        lw = pl.w
+        assert pl.ple_key is not None and lw.ple_value is not None
+        assert lw.ple_norm_key is not None and lw.ple_norm_query is not None
+        assert lw.ple_norm_conv is not None and lw.ple_conv1d is not None
+        T, hc, H = res_hc.shape
+        B = self.rows
+        w_per_row = T // B
+
+        key = _rms_norm_grouped(pl.ple_key(emb_bf16).reshape(T, hc, H), lw.ple_norm_key, cfg.rms_norm_eps)
+        query = _rms_norm_grouped(res_hc, lw.ple_norm_query, cfg.rms_norm_eps)
+
+        s = (key.float() * query.float()).sum(dim=-1, keepdim=True) * (1.0 / math.sqrt(float(H)))
+        mag = torch.sqrt(s.abs().clamp(min=1e-6))
+        gate = torch.sigmoid(torch.sign(s) * mag)
+
+        val = bf16_linear(emb_bf16, lw.ple_value)
+        gated = (val.float().unsqueeze(1) * gate).to(res_hc.dtype)
+
+        normalized = _rms_norm_grouped(gated, lw.ple_norm_conv, cfg.rms_norm_eps).reshape(T, hc * H)
+
+        ple_conv_state = self.pool.region(f"layer{lw.index}.ple_conv")  # [S, 9, hc*H]
+        w_conv = lw.ple_conv1d  # [hc*H, 4] f32
+        dil = cfg.ple_ngram_size
+        hist = cfg.ple_hist_len
+
+        conv_outs = []
+        conv_histories = []
+        for bi in range(B):
+            row_1d = state_rows_i64[bi : bi + 1]
+            norm_b = normalized[bi * w_per_row : (bi + 1) * w_per_row]
+            hist_cur = ple_conv_state.index_select(0, row_1d).squeeze(0)  # [9, hc*H]
+            padded = torch.cat((hist_cur, norm_b), dim=0)                 # [9 + w_per_row, hc*H]
+            conv_acc = padded[0:w_per_row].float() * w_conv[:, 0]
+            for k in range(1, cfg.ple_conv_kernel):
+                off = k * dil
+                conv_acc = conv_acc + padded[off : off + w_per_row].float() * w_conv[:, k]
+            conv_outs.append(F.silu(conv_acc).to(res_hc.dtype).reshape(w_per_row, hc, H))
+            if defer_commit:
+                conv_histories.append(padded)
+            else:
+                lc = lengths_i64[bi].clamp(0, w_per_row)
+                idx = lc + torch.arange(hist, dtype=torch.int64, device=self.device)
+                ple_conv_state.index_copy_(0, row_1d, padded.index_select(0, idx).unsqueeze(0))
+
+        conv_out = conv_outs[0] if B == 1 else torch.cat(conv_outs, dim=0)
+        return res_hc + gated + conv_out, (tuple(conv_histories) if defer_commit else None)
+
+    def _run_layer(
+        self,
+        pl: _PreparedQwen4Layer,
+        res_hc: torch.Tensor,
+        *,
+        m,
+        cu_q_i32: torch.Tensor,
+        state_rows_i32: torch.Tensor,
+        kv_cache_u8: torch.Tensor | None,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        slots: torch.Tensor | None,
+        cache_seqlens: torch.Tensor | None,
+        d_active_m: torch.Tensor | None,
+        conv_out_buf: torch.Tensor,
+        gdn_out_buf: torch.Tensor,
+        spec_records: GDNSpecRecords | None = None,
+    ) -> torch.Tensor:
+        cfg = self.config
+        lw = pl.w
+        T = res_hc.shape[0]
+
+        # 1. Attention / GDN block
+        cur, attn_inj = self._hc_mix(res_hc, lw.hc_attn_norm, pl.hc_attn_down_inject, pl.hc_attn_up)
+
+        if pl.kind == "linear_attention":
+            assert pl.wqkv_z is not None and pl.ssm_out is not None
+            assert lw.ssm_beta_alpha is not None and lw.ssm_conv1d is not None
+            assert lw.ssm_a is not None and lw.ssm_dt_bias is not None and lw.ssm_norm is not None
+
+            qkvz = pl.wqkv_z(cur)
+            conv_ch = cfg.gdn_conv_channels
+            qkv_mixed = qkvz[:, :conv_ch].contiguous()
+            z = qkvz[:, conv_ch:].contiguous()
+            ba = bf16_linear(cur, lw.ssm_beta_alpha)
+            nv = cfg.ssm_num_v_heads
+            beta = ba[:, :nv].contiguous()
+            alpha = ba[:, nv:].contiguous()
+
+            conv_state = self.pool.region(f"layer{lw.index}.convolution")
+            ssm_state = self.pool.region(f"layer{lw.index}.recurrent")
+
+            raw_out = gdn_forward(
+                qkv_mixed, z, alpha, beta,
+                lw.ssm_conv1d, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm,
+                conv_state, ssm_state,
+                cu_q_i32, state_rows_i32,
+                conv_out_buf, gdn_out_buf,
+                num_k_heads=cfg.ssm_num_k_heads,
+                num_v_heads=nv,
+                head_k_dim=cfg.ssm_head_dim,
+                head_v_dim=cfg.ssm_head_dim,
+                eps=cfg.rms_norm_eps,
+                permute_grouped=False,
+                spec_records=spec_records,
+                layer_index=lw.index,
+                return_raw_gdn_out=True,
+            )
+            gated = _rms_norm_grouped(raw_out, lw.ssm_norm, cfg.rms_norm_eps) * torch.sigmoid(
+                z.reshape(T, nv, cfg.ssm_head_dim).float()
+            ).to(raw_out.dtype)
+            attn_out = pl.ssm_out(gated.reshape(T, nv * cfg.ssm_head_dim))
+        else:
+            assert pl.wqkv_gate is not None and pl.attn_out is not None
+            assert self.flashinfer_attn is not None and kv_cache_u8 is not None
+            assert lw.attn_q_norm is not None and lw.attn_k_norm is not None
+            assert cos is not None and sin is not None and slots is not None and cache_seqlens is not None
+
+            qkv_all = pl.wqkv_gate(cur)
+            q_out = torch.empty((T, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
+            gate_out = torch.empty((T, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=self.device)
+            op_fused_qk_norm_rope_kv_write_packed_k4v8(
+                qkv_all, lw.attn_q_norm, lw.attn_k_norm, cos, sin, slots,
+                q_out, gate_out, kv_cache_u8,
+                pl.local_attn_idx, self.num_local_attn,
+                PAGE_TOKENS, cfg.num_heads, cfg.num_kv_heads, cfg.rms_norm_eps,
+                False,
+            )
+            attn_out_buf = torch.empty((T, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
+            attended = self.flashinfer_attn.run_packed(
+                q_out, kv_cache_u8, pl.local_attn_idx, self.num_local_attn,
+                m.page_table, cache_seqlens, cu_q_i32, attn_out_buf,
+                already_planned=True,
+            )
+            attn_gated = torch.empty((T, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=self.device)
+            op_fused_attn_sigmoid_gate_bf16(attended, gate_out, attn_gated)
+            attn_out = pl.attn_out(attn_gated)
+
+        res_hc = self._hc_combine(res_hc, attn_out, attn_inj)
+
+        # 2. MoE + Shared Expert block (fused router + SwiGLU + sh_gate_add!)
+        cur, ffn_inj = self._hc_mix(res_hc, lw.hc_ffn_norm, pl.hc_ffn_down_inject, pl.hc_ffn_up)
+
+        router_logits = bf16_linear(cur, lw.router_w)
+        topk_w, topk_ids = qwen4_router_topk8_f32(router_logits)
+        moe_out = pl.moe(cur, topk_ids, topk_w, d_active_m=d_active_m)
+
+        sh_gu = pl.sh_gate_up(cur)
+        sh_inter = qwen4_swiglu_bf16(sh_gu)
+        sh_out = pl.sh_down(sh_inter)
+        ffn_out = qwen4_sh_gate_add_bf16(cur, lw.sh_gate_inp, sh_out, moe_out)
+
+        return self._hc_combine(res_hc, ffn_out, ffn_inj)
+
+    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        assert self.lm_head is not None
+        out = self.lm_head(hidden.contiguous())
+        return out if out.dtype == self.logits_dtype else out.to(self.logits_dtype)
+
+    def __call__(
+        self,
+        m,
+        *,
+        spec_records: GDNSpecRecords | None = None,
+        return_all_hc: bool = False,
+        defer_ple_commit: bool = False,
+    ):
+        cfg = self.config
+        T, H, hc = self.tokens, cfg.hidden, cfg.hc_count
+        B = self.rows
+        w_per_row = T // B
+        is_prefill = (self.mode == "prefill")
+        d_active_m = m.live_counts[:1].to(torch.int32).contiguous() if (is_prefill and B == 1) else None
+
+        cu_q_i32 = m.query_start_loc.to(torch.int32).contiguous()
+        state_rows_i32 = m.state_rows.to(torch.int32).contiguous()
+        state_rows_i64 = m.state_rows.to(torch.int64)
+        positions_i32 = m.positions.to(torch.int32).contiguous()
+
+        kv_cache_u8 = self.pool.page_tensor("trunk_kv") if self.num_local_attn > 0 else None
+        cos = sin = slots = cache_seqlens = None
+        if self.flashinfer_attn is not None:
+            rpos = rotary_positions(m)
+            if rpos.ndim == 1:
+                freqs = rpos.clamp_min(0).float()[:, None] * self.inv_freq[None, :]
+            else:
+                rcols = rpos.clamp_min(0).expand(-1, 3) if rpos.shape[1] == 1 else rpos.clamp_min(0)
+                freqs = rcols[:, self.rotary_axes].float() * self.inv_freq[None, :]
+            cos = freqs.cos().contiguous()
+            sin = freqs.sin().contiguous()
+            cols = (m.positions.clamp_min(0) // PAGE_TOKENS).clamp(max=m.token_page_table.shape[1] - 1)
+            tok_rows = torch.arange(m.positions.numel(), device=self.device)
+            tok_pages = m.token_page_table[tok_rows, cols]
+            slots = torch.where(
+                (m.positions >= 0) & (tok_pages >= 0),
+                tok_pages.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS),
+                -1,
+            )
+            cache_seqlens = torch.where(m.lengths > 0, (m.starts + m.lengths).int(), 0)
+            if self.micro_chunk == T:
+                self.flashinfer_attn.plan_device(m.page_table, cache_seqlens, m.query_start_loc)
+
+        conv_out_buf = torch.empty((self.micro_chunk, cfg.gdn_conv_channels), dtype=torch.bfloat16, device=self.device)
+        gdn_out_buf = torch.empty((self.micro_chunk, cfg.ssm_num_v_heads, cfg.ssm_head_dim), dtype=torch.bfloat16, device=self.device)
+
+        # ---- ASYNC PLE/ENGRAM PUBLISH (overlapped behind Layer 0 on Rank 0; noop on peers) ----
+        lengths_i64 = (
+            m.live_counts[:1].to(torch.int64)
+            if (is_prefill and B == 1)
+            else m.lengths[:B].to(torch.int64)
+        )
+        ple_prev_histories: list[torch.Tensor] = []
+        ple_deferred: PLEDeferredCommit | None = None
+        if self.disk_ple is not None:
+            assert self.sequence is not None
+            if self.rank == 0:
+                ple_layer = cfg.ple_layers[0]
+                ple_prev_all = self.pool.region(f"layer{ple_layer}.ple_prev")
+                row_chunks = []
+                for bi in range(B):
+                    row_1d = state_rows_i64[bi : bi + 1]
+                    prev_cur = ple_prev_all.index_select(0, row_1d).squeeze(0)
+                    tok_b = m.token_ids[bi * w_per_row : (bi + 1) * w_per_row]
+                    pos_b = positions_i32[bi * w_per_row : (bi + 1) * w_per_row]
+                    ple_rows_b, ext_p1 = self.disk_ple.compute_row_ids_with_history(tok_b, pos_b, prev_cur)
+                    row_chunks.append(ple_rows_b)
+                    if defer_ple_commit:
+                        ple_prev_histories.append(ext_p1)
+                    else:
+                        lc = lengths_i64[bi].clamp(0, w_per_row)
+                        idx = lc + torch.arange(2, dtype=torch.int64, device=self.device)
+                        ple_prev_all.index_copy_(0, row_1d, ext_p1[idx].unsqueeze(0))
+                ple_rows_all = row_chunks[0] if B == 1 else torch.cat(row_chunks, dim=0)
+                self.disk_ple.publish_rows(ple_rows_all, sequence=self.sequence)
+            else:
+                self.disk_ple.publish_noop(sequence=self.sequence)
+
+        fp8_row_bytes = hc * H + hc * 4  # 8208 B/tok (16B-aligned, 2.00x smaller than 16384 B BF16!)
+
+        # ---- PIPELINED IN-GRAPH MICRO-CHUNK PREFILL (all ranks compute & transfer in parallel!) ----
+        if self.micro_chunk < T:
+            assert self.bridge is not None and B == 1 and self.weights.head_on_rank0
+            M_c = self.micro_chunk
+            n_chunks = T // M_c
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            total_live = m.live_counts[:1].to(torch.int32).contiguous()
+            starts_i32 = m.starts[:1].to(torch.int32)
+
+            lc_list: list[torch.Tensor] = []
+            cu_q_list: list[torch.Tensor] = []
+            cseq_list: list[torch.Tensor] = []
+            for ci in range(n_chunks):
+                s0 = ci * M_c
+                e0 = s0 + M_c
+                lc_c = (total_live - s0).clamp(0, M_c).contiguous()
+                lc_list.append(lc_c)
+                cu_q_list.append(torch.cat((zero_i32, lc_c), dim=0).contiguous())
+                cum_c = total_live.clamp(0, e0)
+                cseq_list.append(torch.where(lc_c > 0, starts_i32 + cum_c, zero_i32).contiguous())
+
+            emb_chunks: list[torch.Tensor] = []
+            ple_emb_all: torch.Tensor | None = None
+            if self.rank == 0:
+                assert self.weights.embed is not None
+                emb_all = q4_0_embedding(
+                    self.weights.embed.qs, self.weights.embed.scales,
+                    m.token_ids.to(torch.int32),
+                    vocab_size=self.weights.embed.out_features, hidden_size=H,
+                )
+                emb_all = torch.where((positions_i32 >= 0)[:, None], emb_all, 0)
+                for ci in range(n_chunks):
+                    emb_chunks.append(
+                        emb_all[ci * M_c : (ci + 1) * M_c].unsqueeze(1).expand(M_c, hc, H).contiguous()
+                    )
+
+            in_buf: torch.Tensor | None = None
+            finished_hc: list[torch.Tensor | None] = [None] * n_chunks
+            W = self.world_size
+            for step in range(n_chunks + W - 1):
+                ci_run = step - self.rank
+                send_pkt: torch.Tensor | None = None
+                send_dst = -1
+                d_send_m: torch.Tensor | None = None
+                if 0 <= ci_run < n_chunks:
+                    cur_res = emb_chunks[ci_run] if self.rank == 0 else in_buf
+                    assert cur_res is not None
+                    s0, e0 = ci_run * M_c, (ci_run + 1) * M_c
+                    lc_c = lc_list[ci_run]
+                    cu_q_c = cu_q_list[ci_run]
+                    cseq_c = cseq_list[ci_run]
+                    cos_c = None if cos is None else cos[s0:e0].contiguous()
+                    sin_c = None if sin is None else sin[s0:e0].contiguous()
+                    slots_c = None if slots is None else slots[s0:e0].contiguous()
+                    if self.flashinfer_attn is not None:
+                        self.flashinfer_attn.plan_device(m.page_table, cseq_c, cu_q_c)
+                    for pl in self.layers:
+                        if self.rank == 0 and self.disk_ple is not None and pl.w.index in cfg.ple_layers and pl.ple_key is not None:
+                            if ple_emb_all is None:
+                                self.disk_ple.wait_ready()
+                                ple_emb_all = torch.where(
+                                    (positions_i32 >= 0)[:, None], self.disk_ple.dequant_bf16(T), 0,
+                                )
+                            cur_res, _ = self._apply_ple(
+                                pl, cur_res, ple_emb_all[s0:e0].contiguous(),
+                                state_rows_i64, lc_c.to(torch.int64), defer_commit=False,
+                            )
+                        cur_res = self._run_layer(
+                            pl, cur_res,
+                            m=m, cu_q_i32=cu_q_c, state_rows_i32=state_rows_i32,
+                            kv_cache_u8=kv_cache_u8, cos=cos_c, sin=sin_c,
+                            slots=slots_c, cache_seqlens=cseq_c,
+                            d_active_m=lc_c, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
+                            spec_records=None,
+                        )
+                    send_pkt = qwen4_hc_pack_fp8(cur_res)
+                    send_dst = (self.rank + 1) % W
+                    d_send_m = lc_c
+                    del cur_res
+
+                src_peer = (self.rank - 1) % W
+                ci_recv = step - src_peer
+                recv_pkt: torch.Tensor | None = None
+                d_recv_m: torch.Tensor | None = None
+                if 0 <= ci_recv < n_chunks:
+                    recv_pkt = torch.empty((M_c, fp8_row_bytes), dtype=torch.uint8, device=self.device)
+                    d_recv_m = lc_list[ci_recv]
+                else:
+                    src_peer = -1
+
+                self.bridge.pipeline_shift(
+                    send_pkt, send_dst, recv_pkt, src_peer,
+                    d_send_m=d_send_m, d_recv_m=d_recv_m, row_bytes=fp8_row_bytes,
+                )
+                del send_pkt
+                if recv_pkt is not None:
+                    unpacked = qwen4_hc_unpack_fp8(recv_pkt, hc, H)
+                    del recv_pkt
+                    if self.rank == 0:
+                        finished_hc[ci_recv] = unpacked
+                    else:
+                        in_buf = unpacked
+
+            if self.rank != 0:
+                if self.disk_ple is not None:
+                    self.disk_ple.wait_ready()
+                if return_all_hc or defer_ple_commit:
+                    return None, None, None, None
+                return None, None
+
+            assert all(c is not None for c in finished_hc) and self.lm_head is not None
+            all_hc = torch.cat([c.reshape(M_c, hc * H) for c in finished_hc], dim=0).contiguous()  # type: ignore[union-attr]
+            final_h = torch.cat([self._hc_head_mix(c) for c in finished_hc], dim=0)  # type: ignore[arg-type]
+            sampled_h = final_h[m.sample_indices].contiguous()
+            logits = self.project_logits(sampled_h)
+            if return_all_hc or defer_ple_commit:
+                return sampled_h, logits, all_hc, ple_deferred
+            return sampled_h, logits
+
+        # ---- STAGE 0: Embed + Rank 0 layers ----
+        res_hc: torch.Tensor | None = None
+        if self.rank == 0:
+            assert self.weights.embed is not None
+            emb = q4_0_embedding(
+                self.weights.embed.qs, self.weights.embed.scales,
+                m.token_ids.to(torch.int32),
+                vocab_size=self.weights.embed.out_features, hidden_size=H,
+            )
+            emb = torch.where((positions_i32 >= 0)[:, None], emb, 0)
+            res_hc = emb.unsqueeze(1).expand(T, hc, H).contiguous()
+            for pl in self.layers:
+                if self.disk_ple is not None and pl.w.index in cfg.ple_layers and pl.ple_key is not None:
+                    self.disk_ple.wait_ready()
+                    ple_emb = self.disk_ple.dequant_bf16(T)
+                    ple_emb = torch.where((positions_i32 >= 0)[:, None], ple_emb, 0)
+                    res_hc, conv_hists = self._apply_ple(
+                        pl, res_hc, ple_emb, state_rows_i64, lengths_i64, defer_commit=defer_ple_commit,
+                    )
+                    if defer_ple_commit and conv_hists is not None:
+                        ple_deferred = PLEDeferredCommit(
+                            layer_index=pl.w.index,
+                            prev_histories=tuple(ple_prev_histories),
+                            conv_histories=conv_hists,
+                            state_rows=state_rows_i64,
+                        )
+                res_hc = self._run_layer(
+                    pl, res_hc,
+                    m=m, cu_q_i32=cu_q_i32, state_rows_i32=state_rows_i32,
+                    kv_cache_u8=kv_cache_u8, cos=cos, sin=sin,
+                    slots=slots, cache_seqlens=cache_seqlens,
+                    d_active_m=d_active_m, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
+                    spec_records=spec_records,
+                )
+
+        # ---- PIPELINE HOPS across ranks 0 -> 1 -> ... -> last_rank (2x compressed FP8 E4M3 per-stream!) ----
+        for src in range(self.world_size - 1):
+            dst = src + 1
+            assert self.bridge is not None
+            send_pkt = qwen4_hc_pack_fp8(res_hc) if self.rank == src else None
+            recv_pkt = torch.empty((T, fp8_row_bytes), dtype=torch.uint8, device=self.device) if self.rank == dst else None
+            self.bridge.send_recv(src, dst, send_pkt, recv_pkt, d_active_m=d_active_m, row_bytes=fp8_row_bytes)
+            del send_pkt
+            if self.rank == dst:
+                assert recv_pkt is not None
+                res_hc = qwen4_hc_unpack_fp8(recv_pkt, hc, H)
+                del recv_pkt
+                for pl in self.layers:
+                    res_hc = self._run_layer(
+                        pl, res_hc,
+                        m=m, cu_q_i32=cu_q_i32, state_rows_i32=state_rows_i32,
+                        kv_cache_u8=kv_cache_u8, cos=cos, sin=sin,
+                        slots=slots, cache_seqlens=cache_seqlens,
+                        d_active_m=d_active_m, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
+                        spec_records=spec_records,
+                    )
+
+        # ---- RETURN HOP TO RANK 0 ----
+        last_rank = self.world_size - 1
+        final_h: torch.Tensor | None = None
+        all_hc: torch.Tensor | None = None
+
+        if self.weights.head_on_rank0:
+            # MTP path: send FP8-compressed [T, hc, H] back to Rank 0 (2x smaller on 100 Mbps hop!)
+            if self.world_size > 1:
+                assert self.bridge is not None
+                send_pkt = qwen4_hc_pack_fp8(res_hc) if self.rank == last_rank else None
+                recv_pkt = torch.empty((T, fp8_row_bytes), dtype=torch.uint8, device=self.device) if self.rank == 0 else None
+                self.bridge.send_recv(last_rank, 0, send_pkt, recv_pkt, d_active_m=d_active_m, row_bytes=fp8_row_bytes)
+                del send_pkt
+                if self.rank == 0:
+                    assert recv_pkt is not None
+                    res_hc = qwen4_hc_unpack_fp8(recv_pkt, hc, H)
+                    all_hc = res_hc.reshape(T, hc * H)
+                    del recv_pkt
+            else:
+                assert res_hc is not None
+                all_hc = res_hc.reshape(T, hc * H).contiguous()
+
+            if self.rank == 0:
+                assert res_hc is not None
+                final_h = self._hc_head_mix(res_hc)
+        else:
+            # Non-MTP path: run _hc_head_mix on last_rank and return compact [T, H].
+            if self.rank == last_rank:
+                assert res_hc is not None
+                final_h = self._hc_head_mix(res_hc)
+                if self.world_size == 1:
+                    all_hc = res_hc.reshape(T, hc * H).contiguous()
+                del res_hc
+
+            if self.world_size > 1:
+                assert self.bridge is not None
+                send_h = final_h.contiguous() if self.rank == last_rank else None
+                recv_h = torch.empty((T, H), dtype=torch.bfloat16, device=self.device) if self.rank == 0 else None
+                self.bridge.send_recv(last_rank, 0, send_h, recv_h, d_active_m=d_active_m, row_bytes=H * 2)
+                del send_h
+                if self.rank == 0:
+                    final_h = recv_h
+
+        if self.rank != 0:
+            if self.disk_ple is not None:
+                self.disk_ple.wait_ready()
+            if return_all_hc or defer_ple_commit:
+                return None, None, None, None
+            return None, None
+
+        assert final_h is not None and self.lm_head is not None
+        sampled_h = final_h[m.sample_indices].contiguous()
+        logits = self.project_logits(sampled_h)
+        if return_all_hc or defer_ple_commit:
+            return sampled_h, logits, all_hc, ple_deferred
+        return sampled_h, logits
