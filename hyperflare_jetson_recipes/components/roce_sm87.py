@@ -33,6 +33,16 @@ def _roce_sm87_ext():
     )
 
 
+def copy_state_row_cond(
+    src_backing: torch.Tensor,
+    src_row: torch.Tensor,
+    dst_backing: torch.Tensor,
+    dst_row: torch.Tensor,
+) -> None:
+    """Zero-temp conditional 2D state-pool row copy across same or distinct backing pools."""
+    _roce_sm87_ext().copy_row_cond(src_backing, src_row, dst_backing, dst_row)
+
+
 class SM87PPBridge:
     """Thin SM87 pipeline-parallel send/recv & simultaneous shift bridge backed by RoceProxy."""
 
@@ -85,26 +95,12 @@ class SM87PPBridge:
                     dst_mask |= (1 << int(d))
 
         ext.pp_exchange(
-            s_t,
-            r_t,
-            self.region_ptr,
-            self.d_seq,
+            s_t, r_t, self.region_ptr, self.d_seq,
             d_active_m if s_t is not None else None,
             d_active_m if r_t is not None else None,
-            self.send_off,
-            self.recv_off,
-            self.flag_off,
-            self.ctrl_off,
-            self.slot_bytes,
-            self.rank,
-            self.world_size,
-            int(src_rank),
-            self.n_rails,
-            s_bytes,
-            r_bytes,
-            int(row_bytes),
-            int(dst_mask),
-            self.spin_limit,
+            self.send_off, self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
+            self.rank, self.world_size, int(src_rank), self.n_rails,
+            s_bytes, r_bytes, int(row_bytes), int(dst_mask), self.spin_limit,
         )
 
     def pipeline_shift(
@@ -134,26 +130,57 @@ class SM87PPBridge:
         peer = int(src_rank) if r_t is not None else 0
 
         ext.pp_exchange(
-            s_t,
-            r_t,
-            self.region_ptr,
-            self.d_seq,
+            s_t, r_t, self.region_ptr, self.d_seq,
             d_send_m if s_t is not None else None,
             d_recv_m if r_t is not None else None,
-            self.send_off,
-            self.recv_off,
-            self.flag_off,
-            self.ctrl_off,
-            self.slot_bytes,
-            self.rank,
-            self.world_size,
-            peer,
-            self.n_rails,
-            s_bytes,
-            r_bytes,
-            int(row_bytes),
-            int(dst_mask),
-            self.spin_limit,
+            self.send_off, self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
+            self.rank, self.world_size, peer, self.n_rails,
+            s_bytes, r_bytes, int(row_bytes), int(dst_mask), self.spin_limit,
+        )
+
+    def post_send(
+        self,
+        send_tensor: torch.Tensor | None,
+        dst_rank: int,
+        *,
+        d_send_m: torch.Tensor | None = None,
+        row_bytes: int = 0,
+    ) -> None:
+        """Non-blocking half of pipeline_shift: stages payload & rings ABI-15 doorbell, returns immediately."""
+        ext = _roce_sm87_ext()
+        s_t = send_tensor.contiguous() if (send_tensor is not None and dst_rank >= 0) else None
+        s_bytes = int(s_t.nbytes) if s_t is not None else 16
+        if s_bytes % 16 != 0 or s_bytes > self.slot_bytes:
+            raise ValueError(f"SM87PPBridge post_send invalid size {s_bytes} (slot_bytes={self.slot_bytes})")
+        dst_mask = (1 << int(dst_rank)) if (s_t is not None and int(dst_rank) != self.rank) else 0
+        ext.pp_post_send(
+            s_t, self.region_ptr, self.d_seq,
+            d_send_m if s_t is not None else None,
+            self.send_off, self.ctrl_off, self.slot_bytes,
+            s_bytes, int(row_bytes), int(dst_mask),
+        )
+
+    def wait_recv(
+        self,
+        recv_tensor: torch.Tensor | None,
+        src_rank: int,
+        *,
+        d_recv_m: torch.Tensor | None = None,
+        row_bytes: int = 0,
+    ) -> None:
+        """Second half of pipeline_shift: waits on peer readiness flags & copies recv payload."""
+        ext = _roce_sm87_ext()
+        r_t = recv_tensor if (recv_tensor is not None and src_rank >= 0) else None
+        r_bytes = int(r_t.nbytes) if r_t is not None else 0
+        if r_bytes % 16 != 0 or r_bytes > self.slot_bytes:
+            raise ValueError(f"SM87PPBridge wait_recv invalid size {r_bytes} (slot_bytes={self.slot_bytes})")
+        peer = int(src_rank) if r_t is not None else 0
+        ext.pp_wait_recv(
+            r_t, self.region_ptr, self.d_seq,
+            d_recv_m if r_t is not None else None,
+            self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
+            self.rank, self.world_size, peer, self.n_rails,
+            r_bytes, int(row_bytes), self.spin_limit,
         )
 
     def broadcast_from_root(
@@ -170,24 +197,9 @@ class SM87PPBridge:
         r_bytes = int(r_t.nbytes) if r_t is not None else 0
         dst_mask = ((1 << self.world_size) - 1) ^ 1 if is_src else 0
         ext.pp_exchange(
-            s_t,
-            r_t,
-            self.region_ptr,
-            self.d_seq,
-            None,
-            None,
-            self.send_off,
-            self.recv_off,
-            self.flag_off,
-            self.ctrl_off,
-            self.slot_bytes,
-            self.rank,
-            self.world_size,
-            0,
-            self.n_rails,
-            s_bytes,
-            r_bytes,
-            0,
-            int(dst_mask),
-            self.spin_limit,
+            s_t, r_t, self.region_ptr, self.d_seq,
+            None, None,
+            self.send_off, self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
+            self.rank, self.world_size, 0, self.n_rails,
+            s_bytes, r_bytes, 0, int(dst_mask), self.spin_limit,
         )

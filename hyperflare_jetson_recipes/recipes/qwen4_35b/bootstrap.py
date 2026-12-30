@@ -68,6 +68,11 @@ from .mtp import (
     PreparedQwen4PeerMTPRound,
     PreparedQwen4SpeculativePrefill,
 )
+from .pipespec import (
+    PipeSpecState,
+    PreparedQwen4PeerPipeSpecTick,
+    PreparedQwen4PipeSpecTick,
+)
 from .pool import ShardedQwen4Pool, continuation_layout, page_bytes
 from .weights import Qwen4Weights
 
@@ -101,6 +106,14 @@ class Qwen4Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="MoE packing format for blk.40 MTP drafter on Rank 0: auto (nvfp4 for PP=3, q3 for PP=2), q2, q3, or nvfp4",
     )
+    pipespec: bool = param(
+        False,
+        flag="--pipespec",
+        group="advanced options",
+        value_type=bool,
+        scope=ParameterScope.COMBINE,
+        help="Enable Continuous w=1 PipeSpec inter-round speculative pipeline parallelism for PP>=2",
+    )
 
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Qwen4Parameters:
         resolved = super().resolve(args, configuration, alias, context)
@@ -125,7 +138,13 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None
 
     @property
+    def pipespec(self) -> bool:
+        return bool(self.parameters.pipespec and self.mtp)
+
+    @property
     def speculative_widths(self) -> tuple[int, ...]:
+        if self.pipespec:
+            return (1,)
         base = super().speculative_widths
         max_w = base[-1]
         if max_w <= 4:
@@ -139,7 +158,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def completion_token_capacity(self) -> int:
-        return max((w for _, w in self.speculative_shapes), default=1) if self.mtp else 1
+        return max(2, max((w for _, w in self.speculative_shapes), default=1)) if self.mtp else 1
 
 
 @with_autotune_effort
@@ -280,7 +299,7 @@ def prepare(
         ple_req = str(config.parameters.ple_dir).strip()
         if ple_req.lower() != "off" and cfg.ple_layers:
             ple_env = os.environ.get("QWEN4_PLE_DIR", "").strip()
-            ple_meta_dir = (Path(ple_env) if ple_env else (Path(snapshot.directory).parent / "qwen4-ple-fp8")) if ple_req == "auto" else Path(ple_req)
+            ple_meta_dir = (Path(ple_env) if ple_env else (snapshot.parent / "qwen4-ple-fp8")) if ple_req == "auto" else Path(ple_req)
             ple_core_data = (
                 DiskPLECoreData.from_meta_dir(ple_meta_dir, cfg, world_size=world_size)
                 if rank == 0
@@ -296,6 +315,17 @@ def prepare(
                 ple_rows=ple_core_data.ple_rows if ple_core_data is not None else 160_003_584,
                 host_allocator=None if core_storage is None else core_storage.host_allocate,
                 core_data=ple_core_data,
+            )
+        pipespec_enabled = bool(config.pipespec and mtp_enabled and world_size >= 2)
+        pipe_state: PipeSpecState | None = None
+        if pipespec_enabled:
+            pipe_state = PipeSpecState.allocate(
+                cfg,
+                pool,
+                rank=rank,
+                world_size=world_size,
+                device=device,
+                host_allocator=None if core_storage is None else core_storage.host_allocate,
             )
         if core_storage is not None:
             core_storage.seal_low_window()
@@ -325,6 +355,7 @@ def prepare(
         "ple": disk_ple is not None,
         "mtp": mtp_enabled,
         "mtp_quant": mtp_quant if mtp_enabled else "",
+        "pipespec": pipespec_enabled,
         "spec_shapes": list(spec_shapes),
         "prefill_chunk_size": config.prefill_chunk_size,
         "contract": f"qwen4_35b.sm87.pp{world_size}.v4",
@@ -356,6 +387,7 @@ def prepare(
         submission_sequence=sequence,
         **completion.buffers(),
         **({} if disk_ple is None else disk_ple.buffers()),
+        **({} if pipe_state is None else pipe_state.buffers()),
     )
 
     if config.prefill_chunk_size >= 1024:
@@ -457,7 +489,25 @@ def prepare(
 
         if mtp_enabled:
             for b, w in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                if rank == 0:
+                if pipespec_enabled and b == 1 and w == 1:
+                    assert pipe_state is not None
+                    if rank == 0:
+                        assert spec_rng is not None and draft_generation is not None and draft_offset is not None
+                        op = PreparedQwen4PipeSpecTick(
+                            weights, pool, bridge, pipe_state, requests, inputs, completion, frame, sequence,
+                            max_pages=blocks,
+                            q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                            rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
+                            device=device, session=session, disk_ple=disk_ple,
+                        )
+                    else:
+                        op = PreparedQwen4PeerPipeSpecTick(
+                            weights, pool, bridge, pipe_state, requests, inputs, sequence,
+                            max_pages=blocks,
+                            q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                            device=device, disk_ple=disk_ple,
+                        )
+                elif rank == 0:
                     assert spec_rng is not None and draft_generation is not None and draft_offset is not None
                     op = PreparedQwen4MTPRound(
                         weights, pool, bridge, requests, inputs, completion, frame, sequence,
@@ -629,6 +679,7 @@ def prepare(
         *fi_ws.scratch_tensors(),
         roce_runtime._counters,
         *([] if disk_ple is None else [disk_ple.staged_weights]),
+        *([] if pipe_state is None else pipe_state.scratch_tensors()),
     ]
     rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp")
 
@@ -651,6 +702,7 @@ def prepare(
             q4_ws, nv_ws, fi_ws, roce_runtime, bridge, frame, sequence,
             *([] if spec_rng is None else [spec_rng, draft_generation, draft_offset]),
             *([] if disk_ple is None else [disk_ple]),
+            *([] if pipe_state is None else [pipe_state]),
             forwards, compiled, stream, graph_pool, session,
         ),
     )

@@ -2072,8 +2072,10 @@ __global__ void mul_mat_vec_q4_0_sw_kernel(
     void * __restrict__ dst,
     const int nb32,
     const int N,
-    const float softcap = 0.0f
+    const float softcap = 0.0f,
+    const int * __restrict__ d_active_m = nullptr
 ) {
+    if (d_active_m != nullptr && *d_active_m <= 0) return;
     constexpr int SUBS = 128 / SUBW;
     const int sub = threadIdx.x / SUBW;
     const int slane = threadIdx.x & (SUBW - 1);
@@ -4057,6 +4059,31 @@ void q4_0_mmvq_bf16(torch::Tensor qs, torch::Tensor scales, torch::Tensor x_q8, 
         (int)K, N, stream);
 }
 
+void q4_0_mmvq_bf16_guarded(
+    torch::Tensor qs, torch::Tensor scales, torch::Tensor x_q8,
+    torch::Tensor out, torch::Tensor d_active_m, int64_t K
+) {
+    const int M = (int)out.size(0);
+    const int N = (int)out.size(1);
+    TORCH_CHECK(M == 1 && K % QK_Q8_0 == 0);
+    const int nb32 = (int)K >> 5;
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    const uint4 * qsp = reinterpret_cast<const uint4 *>(qs.data_ptr());
+    const __half * sp = reinterpret_cast<const __half *>(scales.data_ptr());
+    const uint8_t * vy = x_q8.data_ptr<uint8_t>();
+    void * dst = out.data_ptr();
+    const int * am = d_active_m.data_ptr<int>();
+    if (nb32 <= 8 || ((nb32 & 7) == 0 && (nb32 & 31) != 0)) {
+        const int grid = (N + 15) >> 4;
+        mul_mat_vec_q4_0_sw_kernel<1, false, 8, 8, false><<<grid, 128, 0, stream>>>(
+            qsp, sp, vy, dst, nb32, N, 0.0f, am);
+    } else {
+        const int grid = (N + 3) >> 2;
+        mul_mat_vec_q4_0_sw_kernel<1, false, 32, 8, false><<<grid, 128, 0, stream>>>(
+            qsp, sp, vy, dst, nb32, N, 0.0f, am);
+    }
+}
+
 void q4_0_mmvq_softcap_fp32(torch::Tensor qs, torch::Tensor scales, torch::Tensor x_q8, torch::Tensor out_fp32, int64_t K, double softcap) {
     const int M = (int)out_fp32.size(0);
     const int N = (int)out_fp32.size(1);
@@ -4270,6 +4297,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quantize_q4_0_from_q8_0_aligned", &quantize_q4_0_from_q8_0_aligned, "Quantize GGUF Q8_0 -> 16B-aligned Q4_0");
     m.def("quantize_q8_32_q4_bf16", &quantize_q8_32_q4_bf16, "Unified Q8_32 activation quantizer with Q4_0 bias sum (M=1..16)");
     m.def("q4_0_mmvq_bf16", &q4_0_mmvq_bf16, "Aligned Q4_0 MMVQ / INT8 TC (M=1..16) -> BF16");
+    m.def("q4_0_mmvq_bf16_guarded", &q4_0_mmvq_bf16_guarded, "Guarded aligned Q4_0 MMVQ (M=1, d_active_m early exit) -> BF16");
     m.def("q4_0_mmvq_softcap_fp32", &q4_0_mmvq_softcap_fp32, "Aligned Q4_0 MMVQ / INT8 TC + FP32 tanh softcap (M=1..16)");
     m.def("q4_0_folded_head_add_softcap_fp32", &q4_0_folded_head_add_softcap_fp32, "Fused DSpark Markov Q4_0 K=256 matvec + bias + base_logits + FP32 softcap");
     m.def("q4_0_mmvq_swiglu_packed_bf16", &q4_0_mmvq_swiglu_packed_bf16, "Fused SwiGLU aligned Q4_0 MMVQ / INT8 TC (M=1..16)");
