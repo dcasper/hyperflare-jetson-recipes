@@ -44,12 +44,13 @@ def _persist(tensor: torch.Tensor, device: torch.device, dtype: torch.dtype | No
 
 
 def owned_physical_layers(rank: int, world_size: int) -> tuple[int, ...]:
-    """Balanced physical layer assignment minimizing 100 Mbps hops while enabling 100% lossless NVFP4 on PP=3!
+    """Balanced physical layer assignment for PP=2 and triple-1GbE PP=3 (100% lossless NVFP4 48/48 visits!).
 
     - PP=2 (2 hops): Rank 0 owns prelude (0..5) + postlude (18..23); Rank 1 owns looped core (6..17).
-    - PP=3 (100% NVFP4 48/48 visits!): Rank 0 (1GbE) owns 0..7 (8L + embed/lm_head/DSpark ~= 4.96 GiB);
-                                       Rank 1 (1GbE) owns 8..17 (10L ~= 5.46 GiB);
-                                       Rank 2 (100Mbps) owns 18..23 (6L ~= 3.28 GiB, crossed only once!).
+    - PP=3 (8/7/9 ring-balanced, <=4.96 GiB/rank -> ~131K live KV & 3-stage ring pipelined prefill!):
+        Rank 0 owns 0..7   (6 prelude + 2 core + embed/lm_head/DSpark ~= 4.96 GiB, 12 visits);
+        Rank 1 owns 8..14  (7 core ~= 3.82 GiB, 21 visits);
+        Rank 2 owns 15..23 (3 core + 6 postlude ~= 4.92 GiB, 15 visits).
     """
     if world_size == 2:
         return (0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23) if rank == 0 else tuple(range(6, 18))
@@ -57,8 +58,8 @@ def owned_physical_layers(rank: int, world_size: int) -> tuple[int, ...]:
         if rank == 0:
             return tuple(range(0, 8))
         if rank == 1:
-            return tuple(range(8, 18))
-        return tuple(range(18, 24))
+            return tuple(range(8, 15))
+        return tuple(range(15, 24))
     raise ValueError(f"inkling2_mini_nvfp4 supports world_size in (2, 3), got {world_size}")
 
 
@@ -493,7 +494,7 @@ class Inkling2MiniNVFP4Weights:
                 output_query = _persist(out_q_cpu, device, torch.float32)
                 del out_q_cpu
 
-            if (world_size == 2 and rank == 1) or (world_size == 3 and rank in (0, 1)):
+            if (world_size == 2 and rank == 1) or world_size == 3:
                 cp_q = reader.get_tensor("model.llm.middle_cycle_cross_pass_queries").float()
                 cp_kv = reader.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries").float()
                 core_layers = cfg.loop.core_end - cfg.loop.core_start

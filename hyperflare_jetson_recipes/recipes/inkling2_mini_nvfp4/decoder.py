@@ -245,7 +245,7 @@ class PreparedInkling2MiniNVFP4Decoder:
         sconv_records: list,
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         cfg = self.config
-        T, H = self.tokens, cfg.hidden
+        T, H = partial.shape[0], cfg.hidden
         Hq, Hkv, D, Dr = cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.d_rel
         eps = cfg.rms_norm_eps
         is_decode_or_verify = (self.mode in ("decode", "verify"))
@@ -379,7 +379,7 @@ class PreparedInkling2MiniNVFP4Decoder:
                 q_ready, rel_ready, lw.rpb_rows, sinks,
                 k_cache, ksf_cache, v_cache,
                 state_rows_i32, starts_i32, lengths_i32, cu_q_i32, page_table_i32,
-                attn_out, ring_len, window_size, m.max_query_tokens, self.qk_scale,
+                attn_out, ring_len, window_size, T, self.qk_scale,
             )
         del q_ready, rel_ready, sinks, wr_sink_out
 
@@ -481,11 +481,12 @@ class PreparedInkling2MiniNVFP4Decoder:
 
         def _compute_cross_pass(s0_t: torch.Tensor, s1_t: torch.Tensor):
             assert w.cross_pass_queries_t is not None
-            n0 = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
-            n1 = torch.empty((T, H), dtype=torch.bfloat16, device=self.device)
-            diff = torch.empty((T, H), dtype=torch.float32, device=self.device)
+            T_cp = s0_t.shape[0]
+            n0 = torch.empty((T_cp, H), dtype=torch.bfloat16, device=self.device)
+            n1 = torch.empty((T_cp, H), dtype=torch.bfloat16, device=self.device)
+            diff = torch.empty((T_cp, H), dtype=torch.float32, device=self.device)
             op_cross_pass_prepare(s0_t, s1_t, n0, n1, diff, eps)
-            probs = torch.empty((T, self.num_cross_pass_streams), dtype=torch.float32, device=self.device)
+            probs = torch.empty((T_cp, self.num_cross_pass_streams), dtype=torch.float32, device=self.device)
             op_cross_pass_probs(diff, w.cross_pass_queries_t, probs)
             del diff
             return (n0, n1, probs)
@@ -585,9 +586,272 @@ class PreparedInkling2MiniNVFP4Decoder:
             if hop2_unp is not None:
                 hop2_recv = hop2_unp.reshape(T, n_hop2_vecs * H)
                 del hop2_unp
-        else:
-            # PP=3 100% lossless NVFP4 split with 2x FP8 E4M3 PP hop compression on ALL hops!
+        elif self.world_size == 3 and is_prefill and B == 1 and T == 1536:
+            # ---- PP=3 8/7/9 3-STAGE RING MICRO-CHUNK PIPELINED PREFILL (3 x 512 = 1536 tokens) ----
+            # All 3 Jetsons compute & shift simultaneously around 0 -> 1 -> 2 -> 0 across all 3 loop passes!
+            M_c = 512
+            n_chunks = 3
             r0_core_end = 8
+            r1_core_end = 15
+            core_len = cfg.loop.core_end - cfg.loop.core_start
+            r0_head_cnt = r0_core_end - cfg.loop.core_start
+            r1_mid_end = r1_core_end - cfg.loop.core_start
+
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            total_live = m.live_counts[:1].to(torch.int32).contiguous()
+            lc_list: list[torch.Tensor] = []
+            starts_list: list[torch.Tensor] = []
+            cu_q_list: list[torch.Tensor] = []
+            pos_list: list[torch.Tensor] = []
+            req_list: list[torch.Tensor] = []
+            for ci in range(n_chunks):
+                s0, e0 = ci * M_c, (ci + 1) * M_c
+                lc_c = (total_live - s0).clamp(0, M_c).contiguous()
+                lc_list.append(lc_c)
+                starts_list.append((starts_i32 + s0).contiguous())
+                cu_q_list.append(torch.cat((zero_i32, lc_c), dim=0).contiguous())
+                pos_list.append(positions_i64[s0:e0].contiguous())
+                req_list.append(req_i32[s0:e0].contiguous())
+
+            emb_chunks: list[torch.Tensor] = []
+            if self.rank == 0:
+                assert w.embed is not None and w.embed_norm is not None
+                embedded = q4_0_embedding(
+                    w.embed.qs, w.embed.scales, m.token_ids.to(torch.int32),
+                    vocab_size=w.embed.out_features, hidden_size=H,
+                )
+                emb_all = rmsnorm_bf16(embedded, w.embed_norm, eps)
+                del embedded
+                emb_all = torch.where((positions_i64 >= 0)[:, None], emb_all, 0)
+                for ci in range(n_chunks):
+                    emb_chunks.append(emb_all[ci * M_c : (ci + 1) * M_c].contiguous())
+                del emb_all
+
+            z_vec = torch.zeros((M_c, H), dtype=torch.bfloat16, device=self.device)
+            r0_b0: list[torch.Tensor | None] = [None] * n_chunks
+            r0_pre: list[torch.Tensor | None] = [None] * n_chunks
+            r0_norm: list[torch.Tensor | None] = [None] * n_chunks
+            r1_b0: list[torch.Tensor | None] = [None] * n_chunks
+            r1_pre: list[torch.Tensor | None] = [None] * n_chunks
+            r2_b0: list[torch.Tensor | None] = [None] * n_chunks
+            r2_pre: list[torch.Tensor | None] = [None] * n_chunks
+            r2_cp: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * n_chunks
+            r2_tap23: list[torch.Tensor | None] = [None] * n_chunks
+            in_unp: torch.Tensor | None = None
+
+            total_slots = cfg.loop.num_passes * n_chunks  # 9
+            for step in range(total_slots + 2):           # 11 steps (0..10)
+                ring_vecs = 4 if step < 4 else 3
+                rb = _fp8_row_bytes(ring_vecs)
+
+                slot_run = step - self.rank
+                send_pkt: torch.Tensor | None = None
+                send_dst = -1
+                d_send_m: torch.Tensor | None = None
+
+                if 0 <= slot_run < total_slots:
+                    p_idx = slot_run // n_chunks
+                    ci = slot_run % n_chunks
+                    pass_base = cfg.loop.core_start + p_idx * core_len
+                    s0, e0 = ci * M_c, (ci + 1) * M_c
+                    lc_c = lc_list[ci]
+                    st_c = starts_list[ci]
+                    cu_c = cu_q_list[ci]
+                    pos_c = pos_list[ci]
+                    req_c = req_list[ci]
+                    send_list: list[torch.Tensor] = []
+
+                    if self.rank == 0:
+                        if p_idx == 0:
+                            blocks: tuple[torch.Tensor, ...] = ()
+                            partial = emb_chunks[ci]
+                            for visit in range(0, 6):
+                                phys, pass_i = cfg.visits[visit]
+                                tap_idx = self._tap_index.get(visit)
+                                if tap_idx is not None and auxiliary is not None:
+                                    auxiliary[s0:e0, tap_idx].copy_(partial)
+                                blocks, partial = self._run_layer(
+                                    visit, phys, pass_i, blocks, partial, None,
+                                    m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                    cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                    page_table_i32=page_table_i32, d_active_m=lc_c,
+                                    partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                                )
+                            assert len(blocks) == 1
+                            r0_b0[ci] = blocks[0]
+                            r0_pre[ci] = partial
+                            for k in range(r0_head_cnt):
+                                visit = pass_base + k
+                                phys, pass_i = cfg.visits[visit]
+                                blocks, partial = self._run_layer(
+                                    visit, phys, pass_i, blocks, partial, None,
+                                    m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                    cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                    page_table_i32=page_table_i32, d_active_m=lc_c,
+                                    partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                                )
+                            send_list = [r0_b0[ci], r0_pre[ci], partial]
+                            del blocks, partial
+                        else:
+                            assert in_unp is not None and r0_b0[ci] is not None and r0_pre[ci] is not None
+                            s0_cp = in_unp[:, 0].contiguous()
+                            s1_cp = in_unp[:, 1].contiguous()
+                            in_unp = None
+                            cp_r0 = _compute_cross_pass(s0_cp, s1_cp)
+                            blocks = (r0_b0[ci],)
+                            partial = r0_pre[ci]
+                            for k in range(r0_head_cnt):
+                                visit = pass_base + k
+                                phys, pass_i = cfg.visits[visit]
+                                blocks, partial = self._run_layer(
+                                    visit, phys, pass_i, blocks, partial, cp_r0,
+                                    m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                    cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                    page_table_i32=page_table_i32, d_active_m=lc_c,
+                                    partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                                )
+                            send_list = [s0_cp, s1_cp, partial]
+                            del blocks, partial, cp_r0
+
+                    elif self.rank == 1:
+                        assert in_unp is not None
+                        if p_idx == 0:
+                            r1_b0[ci] = in_unp[:, 0].contiguous()
+                            r1_pre[ci] = in_unp[:, 1].contiguous()
+                            partial = in_unp[:, 2].contiguous()
+                            in_unp = None
+                            cp_r1 = None
+                        else:
+                            s0_cp = in_unp[:, 0].contiguous()
+                            s1_cp = in_unp[:, 1].contiguous()
+                            partial = in_unp[:, 2].contiguous()
+                            in_unp = None
+                            cp_r1 = _compute_cross_pass(s0_cp, s1_cp)
+                            del s0_cp, s1_cp
+                        assert r1_b0[ci] is not None and r1_pre[ci] is not None
+                        blocks = (r1_b0[ci], r1_pre[ci])
+                        tap23_c: torch.Tensor | None = None
+                        for k in range(r0_head_cnt, r1_mid_end):
+                            visit = pass_base + k
+                            phys, pass_i = cfg.visits[visit]
+                            if want_taps and visit == 23:
+                                tap23_c = partial.clone()
+                            blocks, partial = self._run_layer(
+                                visit, phys, pass_i, blocks, partial, cp_r1,
+                                m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                page_table_i32=page_table_i32, d_active_m=lc_c,
+                                partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                            )
+                        assert len(blocks) == 3
+                        if p_idx == 0:
+                            send_list = [r1_b0[ci], r1_pre[ci], blocks[2], partial]
+                        elif p_idx == 1 and want_taps:
+                            assert tap23_c is not None
+                            send_list = [blocks[2], partial, tap23_c]
+                        else:
+                            send_list = [blocks[2], partial]
+                        del blocks, partial, cp_r1, tap23_c
+
+                    else:  # rank == 2
+                        assert in_unp is not None
+                        if p_idx == 0:
+                            r2_b0[ci] = in_unp[:, 0].contiguous()
+                            r2_pre[ci] = in_unp[:, 1].contiguous()
+                            b2_in = in_unp[:, 2].contiguous()
+                            partial = in_unp[:, 3].contiguous()
+                            in_unp = None
+                            cp_r2 = None
+                        else:
+                            b2_in = in_unp[:, 0].contiguous()
+                            partial = in_unp[:, 1].contiguous()
+                            if p_idx == 1 and want_taps:
+                                r2_tap23[ci] = in_unp[:, 2].contiguous()
+                            in_unp = None
+                            cp_r2 = r2_cp[ci]
+                        assert r2_b0[ci] is not None and r2_pre[ci] is not None
+                        blocks = (r2_b0[ci], r2_pre[ci], b2_in)
+                        tap41_c: torch.Tensor | None = None
+                        for k in range(r1_mid_end, core_len):
+                            visit = pass_base + k
+                            phys, pass_i = cfg.visits[visit]
+                            if want_taps and visit == 41:
+                                tap41_c = partial.clone()
+                            blocks, partial = self._run_layer(
+                                visit, phys, pass_i, blocks, partial, cp_r2,
+                                m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                page_table_i32=page_table_i32, d_active_m=lc_c,
+                                partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                            )
+                        if p_idx < cfg.loop.num_passes - 1:
+                            s0_out, s1_out = blocks[2], partial
+                            r2_cp[ci] = _compute_cross_pass(s0_out, s1_out)
+                            send_list = [s0_out, s1_out]
+                        else:
+                            assert w.output_query is not None and w.final_norm is not None
+                            for visit in range(42, 48):
+                                phys, pass_i = cfg.visits[visit]
+                                blocks, partial = self._run_layer(
+                                    visit, phys, pass_i, blocks, partial, None,
+                                    m=m, state_rows_i32=state_rows_i32, starts_i32=st_c, lengths_i32=lc_c,
+                                    cu_q_i32=cu_c, req_i32=req_c, positions_i64=pos_c,
+                                    page_table_i32=page_table_i32, d_active_m=lc_c,
+                                    partial_o=None, partial_ml=None, sconv_records=sconv_records,
+                                )
+                            norm_c = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps, d_active_m=lc_c)[0]
+                            if want_taps:
+                                assert r2_tap23[ci] is not None and tap41_c is not None
+                                send_list = [norm_c, r2_tap23[ci], tap41_c]
+                            else:
+                                send_list = [norm_c]
+                            del norm_c
+                        del blocks, partial, cp_r2, tap41_c
+
+                    while len(send_list) < ring_vecs:
+                        send_list.append(z_vec)
+                    send_pkt = qwen4_hc_pack_fp8(torch.stack(send_list, dim=1))
+                    send_dst = (self.rank + 1) % 3
+                    d_send_m = lc_c
+                    del send_list
+
+                src_peer = (self.rank - 1) % 3
+                slot_recv = step - src_peer
+                recv_pkt: torch.Tensor | None = None
+                d_recv_m: torch.Tensor | None = None
+                if 0 <= slot_recv < total_slots:
+                    ci_recv = slot_recv % n_chunks
+                    recv_pkt = torch.empty((M_c, rb), dtype=torch.uint8, device=self.device)
+                    d_recv_m = lc_list[ci_recv]
+                else:
+                    src_peer = -1
+
+                self.bridge.pipeline_shift(
+                    send_pkt, send_dst, recv_pkt, src_peer,
+                    d_send_m=d_send_m, d_recv_m=d_recv_m, row_bytes=rb,
+                )
+                del send_pkt
+                if recv_pkt is not None:
+                    unp = qwen4_hc_unpack_fp8(recv_pkt, ring_vecs, H)
+                    del recv_pkt
+                    if self.rank == 0 and slot_recv >= (cfg.loop.num_passes - 1) * n_chunks:
+                        ci_recv = slot_recv % n_chunks
+                        r0_norm[ci_recv] = unp[:, 0].contiguous()
+                        if want_taps and auxiliary is not None:
+                            s0_r, e0_r = ci_recv * M_c, (ci_recv + 1) * M_c
+                            auxiliary[s0_r:e0_r, self._tap_index[23]].copy_(unp[:, 1])
+                            auxiliary[s0_r:e0_r, self._tap_index[41]].copy_(unp[:, 2])
+                        del unp
+                    else:
+                        in_unp = unp
+
+            normalized = torch.cat([t for t in r0_norm if t is not None], dim=0) if self.rank == 0 else None
+            del emb_chunks, r0_b0, r0_pre, r0_norm, r1_b0, r1_pre, r2_b0, r2_pre, r2_cp, r2_tap23, in_unp, z_vec
+
+        else:
+            # PP=3 100% lossless NVFP4 8/7/9 split (decode / verify / <=512 prefill) with 2x FP8 PP hops!
+            r0_core_end = 8
+            r1_core_end = 15
             hop1_vecs = None
             if self.rank == 0:
                 assert w.embed is not None and w.embed_norm is not None
@@ -648,13 +912,15 @@ class PreparedInkling2MiniNVFP4Decoder:
 
             cross_pass_r0 = None
             cross_pass_r1 = None
+            cross_pass_r2 = None
             tap_23 = None
             tap_41 = None
-            r1_b2_final: torch.Tensor | None = None
-            r1_part_final: torch.Tensor | None = None
+            r2_b2_final: torch.Tensor | None = None
+            r2_part_final: torch.Tensor | None = None
 
             core_len = cfg.loop.core_end - cfg.loop.core_start
             r0_head_cnt = r0_core_end - cfg.loop.core_start
+            r1_mid_end = r1_core_end - cfg.loop.core_start
             for p_idx in range(cfg.loop.num_passes):
                 pass_base = cfg.loop.core_start + p_idx * core_len
                 if p_idx > 0:
@@ -683,19 +949,17 @@ class PreparedInkling2MiniNVFP4Decoder:
                         r1_partial = h_unp[:, 0].contiguous()
                         del h_unp
 
-                cp_vecs = None
+                r12_vecs = None
+                n_r12 = 3 if (p_idx == 1 and want_taps) else 2
                 if self.rank == 1:
                     assert r1_b0 is not None and r1_pre is not None and r1_partial is not None
                     blocks = (r1_b0, r1_pre)
                     partial = r1_partial
-                    for k in range(r0_head_cnt, core_len):
+                    for k in range(r0_head_cnt, r1_mid_end):
                         visit = pass_base + k
                         phys, pass_idx = cfg.visits[visit]
-                        if want_taps:
-                            if visit == 23:
-                                tap_23 = partial.clone()
-                            elif visit == 41:
-                                tap_41 = partial.clone()
+                        if want_taps and visit == 23:
+                            tap_23 = partial.clone()
                         blocks, partial = self._run_layer(
                             visit, phys, pass_idx, blocks, partial, cross_pass_r1,
                             m=m, state_rows_i32=state_rows_i32, starts_i32=starts_i32, lengths_i32=lengths_i32,
@@ -704,84 +968,128 @@ class PreparedInkling2MiniNVFP4Decoder:
                             partial_o=partial_o, partial_ml=partial_ml, sconv_records=sconv_records,
                         )
                     assert len(blocks) == 3
+                    if p_idx == 1 and want_taps:
+                        assert tap_23 is not None
+                        r12_vecs = [blocks[2], partial, tap_23]
+                    else:
+                        r12_vecs = [blocks[2], partial]
+                    del blocks, partial
+
+                r12_unp = _send_recv_vecs(1, 2, r12_vecs, n_r12)
+                del r12_vecs
+
+                cp_vecs = None
+                if self.rank == 2:
+                    assert r12_unp is not None and b0_saved is not None and pre_partial_saved is not None
+                    b2_cur = r12_unp[:, 0].contiguous()
+                    partial = r12_unp[:, 1].contiguous()
+                    if p_idx == 1 and want_taps:
+                        tap_23 = r12_unp[:, 2].contiguous()
+                    del r12_unp
+                    blocks = (b0_saved, pre_partial_saved, b2_cur)
+                    for k in range(r1_mid_end, core_len):
+                        visit = pass_base + k
+                        phys, pass_idx = cfg.visits[visit]
+                        if want_taps and visit == 41:
+                            tap_41 = partial.clone()
+                        blocks, partial = self._run_layer(
+                            visit, phys, pass_idx, blocks, partial, cross_pass_r2,
+                            m=m, state_rows_i32=state_rows_i32, starts_i32=starts_i32, lengths_i32=lengths_i32,
+                            cu_q_i32=cu_q_i32, req_i32=req_i32, positions_i64=positions_i64,
+                            page_table_i32=page_table_i32, d_active_m=d_active_m,
+                            partial_o=partial_o, partial_ml=partial_ml, sconv_records=sconv_records,
+                        )
                     if p_idx < cfg.loop.num_passes - 1:
                         s0, s1 = blocks[2], partial
-                        cross_pass_r1 = _compute_cross_pass(s0, s1)
+                        cross_pass_r2 = _compute_cross_pass(s0, s1)
                         cp_vecs = [s0, s1]
                         del s0, s1
                     else:
-                        r1_b2_final = blocks[2]
-                        r1_part_final = partial
+                        r2_b2_final = blocks[2]
+                        r2_part_final = partial
                     del blocks, partial
 
                 if p_idx < cfg.loop.num_passes - 1:
-                    cp_unp = _send_recv_vecs(1, 0, cp_vecs, 2)
+                    cp_unp = _send_recv_vecs(2, (0, 1), cp_vecs, 2)
                     del cp_vecs
                     if self.rank == 0:
                         assert cp_unp is not None
                         cross_pass_r0 = _compute_cross_pass(cp_unp[:, 0].contiguous(), cp_unp[:, 1].contiguous())
                         del cp_unp
+                    elif self.rank == 1:
+                        assert cp_unp is not None
+                        cross_pass_r1 = _compute_cross_pass(cp_unp[:, 0].contiguous(), cp_unp[:, 1].contiguous())
+                        del cp_unp
 
-            hop2_vecs = None
-            if self.rank == 1:
-                assert r1_b2_final is not None and r1_part_final is not None
-                hop2_vecs = [r1_b2_final, r1_part_final]
+            # ---- STAGE 3: Postlude directly on Rank 2 (ZERO hop from layer 17 -> 18!) ----
+            normalized = None
+            if self.rank == 2:
+                assert w.output_query is not None and w.final_norm is not None
+                assert b0_saved is not None and pre_partial_saved is not None
+                assert r2_b2_final is not None and r2_part_final is not None
+                blocks = (b0_saved, pre_partial_saved, r2_b2_final)
+                partial = r2_part_final
+                del b0_saved, pre_partial_saved, r2_b2_final, r2_part_final, cross_pass_r2
+                for visit in range(42, 48):
+                    phys, pass_idx = cfg.visits[visit]
+                    blocks, partial = self._run_layer(
+                        visit, phys, pass_idx, blocks, partial, None,
+                        m=m, state_rows_i32=state_rows_i32, starts_i32=starts_i32, lengths_i32=lengths_i32,
+                        cu_q_i32=cu_q_i32, req_i32=req_i32, positions_i64=positions_i64,
+                        page_table_i32=page_table_i32, d_active_m=d_active_m,
+                        partial_o=partial_o, partial_ml=partial_ml, sconv_records=sconv_records,
+                    )
+                normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps, d_active_m=d_active_m)[0]
+                del blocks, partial
+
+            # Final Hop: Rank 2 -> Rank 0 ([normalized] or [normalized, tap_23, tap_41])
+            n_hop3 = 3 if want_taps else 1
+            hop3_vecs = None
+            if self.rank == 2:
+                assert normalized is not None
                 if want_taps:
                     assert tap_23 is not None and tap_41 is not None
-                    hop2_vecs.extend((tap_23, tap_41))
-                del r1_b0, r1_pre, r1_partial, r1_b2_final, r1_part_final, cross_pass_r1, tap_23, tap_41
-
-            # HOP 3B: Rank 1 -> Rank 2 (and Rank 0 for DSpark taps via ABI-15 broadcast!) 2x FP8 compressed!
-            hop2_unp = _send_recv_vecs(1, hop2_recv_ranks, hop2_vecs, n_hop2_vecs)
-            del hop2_vecs
-            if hop2_unp is not None:
-                hop2_recv = hop2_unp.reshape(T, n_hop2_vecs * H)
-                del hop2_unp
-
-        if self.world_size == 3 and self.rank == 0 and want_taps and auxiliary is not None:
-            assert hop2_recv is not None
-            auxiliary[:, self._tap_index[23]].copy_(hop2_recv[:, 2 * H : 3 * H])
-            auxiliary[:, self._tap_index[41]].copy_(hop2_recv[:, 3 * H : 4 * H])
-            del hop2_recv
-            hop2_recv = None
-
-        # ---- STAGE 3: Postlude (Rank 0 in PP=2, Rank 2 in PP=3, visits 42..47, phys 18..23) ----
-        normalized: torch.Tensor | None = None
-        if self.rank == hop2_dst:
-            assert hop2_recv is not None and w.output_query is not None and w.final_norm is not None
-            assert b0_saved is not None and pre_partial_saved is not None
-            b2 = hop2_recv[:, :H].contiguous()
-            partial = hop2_recv[:, H : 2 * H].contiguous()
-            if self.world_size == 2 and want_taps and auxiliary is not None:
-                auxiliary[:, self._tap_index[23]].copy_(hop2_recv[:, 2 * H : 3 * H])
-                auxiliary[:, self._tap_index[41]].copy_(hop2_recv[:, 3 * H : 4 * H])
-            blocks = (b0_saved, pre_partial_saved, b2)
-            del b0_saved, pre_partial_saved, hop2_recv
-
-            for visit in range(42, 48):
-                phys, pass_idx = cfg.visits[visit]
-                blocks, partial = self._run_layer(
-                    visit, phys, pass_idx, blocks, partial, None,
-                    m=m, state_rows_i32=state_rows_i32, starts_i32=starts_i32, lengths_i32=lengths_i32,
-                    cu_q_i32=cu_q_i32, req_i32=req_i32, positions_i64=positions_i64,
-                    page_table_i32=page_table_i32, d_active_m=d_active_m,
-                    partial_o=partial_o, partial_ml=partial_ml, sconv_records=sconv_records,
-                )
-
-            normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps, d_active_m=d_active_m)[0]
-            del blocks, partial
-
-        # PP=3 HOP 3: Rank 2 -> Rank 0 (ONLY [normalized], 1 vector, 2x FP8 compressed!)
-        if self.world_size == 3:
-            hop3_vecs = [normalized] if (self.rank == 2 and normalized is not None) else None
-            if self.rank == 2:
+                    hop3_vecs = [normalized, tap_23, tap_41]
+                else:
+                    hop3_vecs = [normalized]
                 normalized = None
-            hop3_unp = _send_recv_vecs(2, 0, hop3_vecs, 1)
+                del tap_23, tap_41
+            hop3_unp = _send_recv_vecs(2, 0, hop3_vecs, n_hop3)
             del hop3_vecs
             if self.rank == 0:
                 assert hop3_unp is not None
                 normalized = hop3_unp[:, 0].contiguous()
+                if want_taps and auxiliary is not None:
+                    auxiliary[:, self._tap_index[23]].copy_(hop3_unp[:, 1])
+                    auxiliary[:, self._tap_index[41]].copy_(hop3_unp[:, 2])
                 del hop3_unp
+
+        # ---- STAGE 3 (PP=2 ONLY; PP=3 already completed Postlude & Hop 3 above!) ----
+        if self.world_size == 2:
+            normalized = None
+            if self.rank == hop2_dst:
+                assert hop2_recv is not None and w.output_query is not None and w.final_norm is not None
+                assert b0_saved is not None and pre_partial_saved is not None
+                b2 = hop2_recv[:, :H].contiguous()
+                partial = hop2_recv[:, H : 2 * H].contiguous()
+                if want_taps and auxiliary is not None:
+                    auxiliary[:, self._tap_index[23]].copy_(hop2_recv[:, 2 * H : 3 * H])
+                    auxiliary[:, self._tap_index[41]].copy_(hop2_recv[:, 3 * H : 4 * H])
+                blocks = (b0_saved, pre_partial_saved, b2)
+                del b0_saved, pre_partial_saved, hop2_recv
+
+                for visit in range(42, 48):
+                    phys, pass_idx = cfg.visits[visit]
+                    blocks, partial = self._run_layer(
+                        visit, phys, pass_idx, blocks, partial, None,
+                        m=m, state_rows_i32=state_rows_i32, starts_i32=starts_i32, lengths_i32=lengths_i32,
+                        cu_q_i32=cu_q_i32, req_i32=req_i32, positions_i64=positions_i64,
+                        page_table_i32=page_table_i32, d_active_m=d_active_m,
+                        partial_o=partial_o, partial_ml=partial_ml, sconv_records=sconv_records,
+                    )
+
+                normalized = residual_mix([*blocks, partial], w.output_query, norms=[w.final_norm], eps=eps, d_active_m=d_active_m)[0]
+                del blocks, partial
 
         del partial_o, partial_ml
 

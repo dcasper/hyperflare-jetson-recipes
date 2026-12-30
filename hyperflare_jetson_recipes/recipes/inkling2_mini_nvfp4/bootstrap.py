@@ -192,8 +192,9 @@ def prepare(
         raise ValueError("DSpark requested, but mtp.safetensors was not loaded on rank 0")
 
     # Establish RoCE / TCP collective runtime for PP hops
-    max_hop_vecs = 4 if dspark_enabled else 3
-    roce_max_tokens = max_hop_vecs * config.prefill_chunk_size
+    eff_micro_chunk = min(config.prefill_chunk_size, 512) if (world_size == 3 and config.prefill_chunk_size == 1536) else config.prefill_chunk_size
+    max_hop_vecs = 4
+    roce_max_tokens = max_hop_vecs * eff_micro_chunk
     with phase(progress, "Initialize SM87 PP TCP/RoCE transport"):
         roce_runtime = create_roce_runtime(
             group,
@@ -210,11 +211,11 @@ def prepare(
     blocks = (effective_context + PAGE_TOKENS - 1) // PAGE_TOKENS
     slots = request_capacity(config.max_active)
     layout = continuation_layout(
-        cfg, rank=rank, world_size=world_size, prefill_chunk=config.prefill_chunk_size, dspark=dspark_enabled,
+        cfg, rank=rank, world_size=world_size, prefill_chunk=eff_micro_chunk, dspark=dspark_enabled,
     )
     max_row_bytes = max(
         continuation_layout(
-            cfg, rank=r, world_size=world_size, prefill_chunk=config.prefill_chunk_size, dspark=dspark_enabled,
+            cfg, rank=r, world_size=world_size, prefill_chunk=eff_micro_chunk, dspark=dspark_enabled,
         ).row_bytes
         for r in range(world_size)
     )
@@ -246,7 +247,7 @@ def prepare(
             device,
             rank=rank,
             world_size=world_size,
-            prefill_chunk=config.prefill_chunk_size,
+            prefill_chunk=eff_micro_chunk,
             dspark=dspark_enabled,
             storage=core_storage,
             maximum_pages=max(pages, kv_va_budget // bytes_per_page),
@@ -255,6 +256,7 @@ def prepare(
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
         max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
+        nv_max_tokens = max(eff_micro_chunk, slots, max_spec_tokens)
         inputs = SingleTableBatchInputs.allocate(max_tokens, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=cfg.valid_vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
@@ -272,7 +274,7 @@ def prepare(
         )
         nv_ws = NVFP4Workspace(
             device,
-            max_tokens=max_tokens,
+            max_tokens=nv_max_tokens,
             hidden=cfg.hidden,
             intermediate=cfg.intermediate,
             topk=cfg.experts_per_token,
@@ -294,7 +296,7 @@ def prepare(
         "q2_early_layers": q2_n,
         "prefill_chunk_size": config.prefill_chunk_size,
         "dspark": dspark_enabled,
-        "contract": f"inkling2_mini_nvfp4.sm87.pp{world_size}.v5",
+        "contract": f"inkling2_mini_nvfp4.sm87.pp{world_size}.v6",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
@@ -324,7 +326,12 @@ def prepare(
         **completion.buffers(),
     )
 
-    prefill_sizes = (128, config.prefill_chunk_size) if config.prefill_chunk_size >= 512 else (config.prefill_chunk_size,)
+    if config.prefill_chunk_size >= 1024:
+        prefill_sizes = (128, 512, config.prefill_chunk_size)
+    elif config.prefill_chunk_size >= 512:
+        prefill_sizes = (128, config.prefill_chunk_size)
+    else:
+        prefill_sizes = (config.prefill_chunk_size,)
     batch_sizes = batch_capacities(config.max_active)
     forwards, signatures = {}, {}
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")

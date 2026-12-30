@@ -22,6 +22,7 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear
 from hyperflare_jetson_recipes.components.nvfp4_moe import (
     NVFP4MoE,
     NVFP4Workspace,
+    qwen4_gdn_norm_sigmoid_bf16,
     qwen4_hc_combine_bf16,
     qwen4_hc_norm_bf16,
     qwen4_hc_pack_fp8,
@@ -36,6 +37,8 @@ from hyperflare_jetson_recipes.components.pq2_q8_linear import Q4Linear, q4_0_em
 from hyperflare_jetson_recipes.components.ptq1_0_linear import (
     PTQ1Workspace,
     op_fused_attn_sigmoid_gate_bf16,
+    op_gdn_commit_conv_cuda,
+    op_gdn_commit_recurrent_cuda,
 )
 from hyperflare_jetson_recipes.components.roce_sm87 import SM87PPBridge
 from hyperflare_jetson_recipes.components.runtime_helpers import rotary_positions
@@ -190,18 +193,27 @@ class PreparedQwen4Decoder:
         self.num_local_attn = len(local_attn)
         attn_slot = {il: idx for idx, il in enumerate(local_attn)}
 
-        self.micro_chunk = (
-            512
-            if (
-                self.mode == "prefill"
-                and self.rows == 1
-                and self.tokens >= 1024
-                and self.tokens % 512 == 0
-                and self.world_size >= 2
-                and self.weights.head_on_rank0
-            )
-            else self.tokens
-        )
+        if (
+            self.mode == "prefill"
+            and self.rows == 1
+            and self.tokens >= 1024
+            and self.tokens % 512 == 0
+            and self.world_size >= 2
+            and self.weights.head_on_rank0
+        ):
+            self.micro_chunk = 512
+        elif (
+            self.mode == "verify"
+            and self.rows == 1
+            and self.tokens >= 4
+            and self.tokens % 2 == 0
+            and self.world_size == 3
+            and self.weights.head_on_rank0
+        ):
+            # Intra-round Split-Verify micro-pipelining (2x2 for w=4, 3x2 for w=6) across all 3 PP ranks!
+            self.micro_chunk = 2
+        else:
+            self.micro_chunk = self.tokens
 
         self.flashinfer_attn = (
             FA2SM87PagedAttention(
@@ -257,6 +269,7 @@ class PreparedQwen4Decoder:
         lengths_i64: torch.Tensor,
         *,
         defer_commit: bool,
+        hist_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         cfg = self.config
         lw = pl.w
@@ -289,7 +302,7 @@ class PreparedQwen4Decoder:
         for bi in range(B):
             row_1d = state_rows_i64[bi : bi + 1]
             norm_b = normalized[bi * w_per_row : (bi + 1) * w_per_row]
-            hist_cur = ple_conv_state.index_select(0, row_1d).squeeze(0)  # [9, hc*H]
+            hist_cur = hist_override if (hist_override is not None and B == 1) else ple_conv_state.index_select(0, row_1d).squeeze(0)  # [9, hc*H]
             padded = torch.cat((hist_cur, norm_b), dim=0)                 # [9 + w_per_row, hc*H]
             conv_acc = padded[0:w_per_row].float() * w_conv[:, 0]
             for k in range(1, cfg.ple_conv_kernel):
@@ -323,6 +336,8 @@ class PreparedQwen4Decoder:
         conv_out_buf: torch.Tensor,
         gdn_out_buf: torch.Tensor,
         spec_records: GDNSpecRecords | None = None,
+        conv_state_override: torch.Tensor | None = None,
+        ssm_state_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cfg = self.config
         lw = pl.w
@@ -345,8 +360,8 @@ class PreparedQwen4Decoder:
             beta = ba[:, :nv].contiguous()
             alpha = ba[:, nv:].contiguous()
 
-            conv_state = self.pool.region(f"layer{lw.index}.convolution")
-            ssm_state = self.pool.region(f"layer{lw.index}.recurrent")
+            conv_state = conv_state_override if conv_state_override is not None else self.pool.region(f"layer{lw.index}.convolution")
+            ssm_state = ssm_state_override if ssm_state_override is not None else self.pool.region(f"layer{lw.index}.recurrent")
 
             raw_out = gdn_forward(
                 qkv_mixed, z, alpha, beta,
@@ -364,10 +379,8 @@ class PreparedQwen4Decoder:
                 layer_index=lw.index,
                 return_raw_gdn_out=True,
             )
-            gated = _rms_norm_grouped(raw_out, lw.ssm_norm, cfg.rms_norm_eps) * torch.sigmoid(
-                z.reshape(T, nv, cfg.ssm_head_dim).float()
-            ).to(raw_out.dtype)
-            attn_out = pl.ssm_out(gated.reshape(T, nv * cfg.ssm_head_dim))
+            gated = qwen4_gdn_norm_sigmoid_bf16(raw_out, z, lw.ssm_norm, cfg.rms_norm_eps)
+            attn_out = pl.ssm_out(gated)
         else:
             assert pl.wqkv_gate is not None and pl.attn_out is not None
             assert self.flashinfer_attn is not None and kv_cache_u8 is not None
@@ -518,6 +531,9 @@ class PreparedQwen4Decoder:
 
             emb_chunks: list[torch.Tensor] = []
             ple_emb_all: torch.Tensor | None = None
+            ple_hist_cur: torch.Tensor | None = None
+            ple_padded_parts: list[torch.Tensor] = []
+            ple_layer_idx_rec: int = -1
             if self.rank == 0:
                 assert self.weights.embed is not None
                 emb_all = q4_0_embedding(
@@ -529,6 +545,21 @@ class PreparedQwen4Decoder:
                 for ci in range(n_chunks):
                     emb_chunks.append(
                         emb_all[ci * M_c : (ci + 1) * M_c].unsqueeze(1).expand(M_c, hc, H).contiguous()
+                    )
+
+            # For Split-Verify micro-pipelining (mode=="verify", spec_records!=None):
+            # clone live GDN state into per-layer scratch buffers so chunk ci+1 sees chunk ci's
+            # exact recurrent state while leaving live pool state untouched until verified commit!
+            verify_gdn_tmp: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            gdn_layer_ids = tuple(pl.w.index for pl in self.layers if pl.kind == "linear_attention")
+            zero_row_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
+            if spec_records is not None and gdn_layer_ids:
+                for lid in gdn_layer_ids:
+                    c_st = self.pool.region(f"layer{lid}.convolution")
+                    s_st = self.pool.region(f"layer{lid}.recurrent")
+                    verify_gdn_tmp[lid] = (
+                        c_st.index_select(0, state_rows_i64).contiguous(),
+                        s_st.index_select(0, state_rows_i64).contiguous(),
                     )
 
             in_buf: torch.Tensor | None = None
@@ -551,6 +582,14 @@ class PreparedQwen4Decoder:
                     slots_c = None if slots is None else slots[s0:e0].contiguous()
                     if self.flashinfer_attn is not None:
                         self.flashinfer_attn.plan_device(m.page_table, cseq_c, cu_q_c)
+                    sub_rec = (
+                        GDNSpecRecords.allocate(
+                            gdn_layer_ids, 1, M_c, cfg.gdn_conv_channels,
+                            cfg.ssm_num_k_heads, cfg.ssm_num_v_heads, cfg.ssm_head_dim, self.device,
+                        )
+                        if (spec_records is not None and gdn_layer_ids)
+                        else None
+                    )
                     for pl in self.layers:
                         if self.rank == 0 and self.disk_ple is not None and pl.w.index in cfg.ple_layers and pl.ple_key is not None:
                             if ple_emb_all is None:
@@ -558,18 +597,46 @@ class PreparedQwen4Decoder:
                                 ple_emb_all = torch.where(
                                     (positions_i32 >= 0)[:, None], self.disk_ple.dequant_bf16(T), 0,
                                 )
-                            cur_res, _ = self._apply_ple(
+                            cur_res, conv_hists_c = self._apply_ple(
                                 pl, cur_res, ple_emb_all[s0:e0].contiguous(),
-                                state_rows_i64, lc_c.to(torch.int64), defer_commit=False,
+                                state_rows_i64, lc_c.to(torch.int64),
+                                defer_commit=defer_ple_commit,
+                                hist_override=ple_hist_cur if defer_ple_commit else None,
                             )
+                            if defer_ple_commit and conv_hists_c is not None:
+                                padded_c = conv_hists_c[0]  # [hist + M_c, hc*H]
+                                ple_layer_idx_rec = pl.w.index
+                                if ci_run == 0:
+                                    ple_padded_parts.append(padded_c)
+                                else:
+                                    ple_padded_parts.append(padded_c[cfg.ple_hist_len :])
+                                ple_hist_cur = padded_c[M_c : M_c + cfg.ple_hist_len].contiguous()
+                        c_ov, s_ov = verify_gdn_tmp.get(pl.w.index, (None, None))
                         cur_res = self._run_layer(
                             pl, cur_res,
-                            m=m, cu_q_i32=cu_q_c, state_rows_i32=state_rows_i32,
+                            m=m, cu_q_i32=cu_q_c,
+                            state_rows_i32=(zero_row_i32 if c_ov is not None else state_rows_i32),
                             kv_cache_u8=kv_cache_u8, cos=cos_c, sin=sin_c,
                             slots=slots_c, cache_seqlens=cseq_c,
                             d_active_m=lc_c, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
-                            spec_records=None,
+                            spec_records=sub_rec,
+                            conv_state_override=c_ov,
+                            ssm_state_override=s_ov,
                         )
+                        if sub_rec is not None and spec_records is not None and pl.kind == "linear_attention":
+                            slot = spec_records.layer_to_slot[pl.w.index]
+                            sub_slot = sub_rec.layer_to_slot[pl.w.index]
+                            spec_records.conv_x[slot, 0, s0:e0].copy_(sub_rec.conv_x[sub_slot, 0])
+                            spec_records.k_norm[slot, 0, s0:e0].copy_(sub_rec.k_norm[sub_slot, 0])
+                            spec_records.delta[slot, 0, s0:e0].copy_(sub_rec.delta[sub_slot, 0])
+                            spec_records.decay[slot, 0, s0:e0].copy_(sub_rec.decay[sub_slot, 0])
+                            if ci_run < n_chunks - 1 and c_ov is not None and s_ov is not None:
+                                op_gdn_commit_conv_cuda(c_ov, sub_rec.conv_x[sub_slot], zero_row_i32, lc_c)
+                                op_gdn_commit_recurrent_cuda(
+                                    s_ov, sub_rec.k_norm[sub_slot], sub_rec.delta[sub_slot], sub_rec.decay[sub_slot],
+                                    zero_row_i32, lc_c, cfg.ssm_num_k_heads, cfg.ssm_num_v_heads,
+                                )
+                    del sub_rec
                     send_pkt = qwen4_hc_pack_fp8(cur_res)
                     send_dst = (self.rank + 1) % W
                     d_send_m = lc_c
@@ -604,6 +671,15 @@ class PreparedQwen4Decoder:
                 if return_all_hc or defer_ple_commit:
                     return None, None, None, None
                 return None, None
+
+            if defer_ple_commit and ple_padded_parts and ple_layer_idx_rec >= 0:
+                ple_deferred = PLEDeferredCommit(
+                    layer_index=ple_layer_idx_rec,
+                    prev_histories=tuple(ple_prev_histories),
+                    conv_histories=(torch.cat(ple_padded_parts, dim=0).contiguous(),),
+                    state_rows=state_rows_i64,
+                )
+            del verify_gdn_tmp
 
             assert all(c is not None for c in finished_hc) and self.lm_head is not None
             all_hc = torch.cat([c.reshape(M_c, hc * H) for c in finished_hc], dim=0).contiguous()  # type: ignore[union-attr]

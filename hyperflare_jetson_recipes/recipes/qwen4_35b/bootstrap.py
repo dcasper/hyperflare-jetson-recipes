@@ -125,6 +125,15 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.speculation is not None
 
     @property
+    def speculative_widths(self) -> tuple[int, ...]:
+        base = super().speculative_widths
+        max_w = base[-1]
+        if max_w <= 4:
+            return base
+        # Sparse even widths so PP=3 verify micro-pipelining (2x2 for w=4, 3x2 for w=6) hits every multi-draft width!
+        return tuple(sorted({*(w for w in (1, 2, 4, 6, 8) if w <= max_w), max_w}))
+
+    @property
     def speculative_shapes(self):
         return speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity)
 
@@ -246,7 +255,7 @@ def prepare(
             mtp=mtp_enabled,
             storage=core_storage,
             maximum_pages=max(pages, kv_va_budget // bytes_per_page),
-            maximum_rows=max(state_rows + 1, row_va_budget // layout.row_bytes),
+            maximum_rows=max(state_rows + 1, row_va_budget // max_row_bytes),
             backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
@@ -318,7 +327,7 @@ def prepare(
         "mtp_quant": mtp_quant if mtp_enabled else "",
         "spec_shapes": list(spec_shapes),
         "prefill_chunk_size": config.prefill_chunk_size,
-        "contract": f"qwen4_35b.sm87.pp{world_size}.v3",
+        "contract": f"qwen4_35b.sm87.pp{world_size}.v4",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 

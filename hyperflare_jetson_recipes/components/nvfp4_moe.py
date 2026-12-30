@@ -128,9 +128,9 @@ class NVFP4MoE:
         ext = _nvfp4_ext()
         M = int(x.shape[0])
         out = torch.empty((M, self.hidden_size), dtype=torch.bfloat16, device=x.device)
-        # Use v6c direct vectorized decode for M<=4 when E>=128 (e.g. Qwen4 E=256 where M=4 has <15%
-        # expert overlap: saves -13.05 ms/round vs v4 grouped verify!), and M<=2 for smaller E (Inkling E=64).
-        decode_max_m = 4
+        # Use v6c direct vectorized decode for M<=8 when E>=128 (Qwen4 E=256: beats ver_v4 by -10..-15 ms!)
+        # and M<=4 for smaller E (Inkling E=64: beats ver_v4 by -3.9 ms at M=4!).
+        decode_max_m = 8 if self.ws.num_experts >= 128 else 4
         if M <= decode_max_m:
             if self.quant_mode == "q2":
                 fn = ext.moe_q2_b16_decode_bf16
@@ -265,3 +265,14 @@ def qwen4_hc_pack_fp8(res_hc: torch.Tensor) -> torch.Tensor:
 
 def qwen4_hc_unpack_fp8(pkt: torch.Tensor, hc: int, H: int) -> torch.Tensor:
     return _nvfp4_ext().qwen4_hc_unpack_fp8(pkt.contiguous(), int(hc), int(H))
+
+
+def qwen4_gdn_norm_sigmoid_bf16(
+    raw_out: torch.Tensor,
+    z: torch.Tensor,
+    w_norm: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_gdn_norm_sigmoid_bf16(
+        raw_out.contiguous(), z.contiguous(), w_norm.contiguous(), float(eps),
+    )
