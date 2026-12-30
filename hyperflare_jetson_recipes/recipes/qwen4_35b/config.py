@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import struct
 import torch
@@ -221,11 +222,188 @@ class _SourceBufferedReader:
         return bytes(out)
 
 
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _next_primes(start: int, count: int) -> tuple[int, ...]:
+    out: list[int] = []
+    cand = max(2, int(start))
+    if cand % 2 == 0 and cand > 2:
+        cand += 1
+    while len(out) < count:
+        if _is_prime(cand):
+            out.append(cand)
+        cand += 2 if cand > 2 else 1
+    return tuple(out)
+
+
+def is_safetensors_checkpoint(snapshot: Path) -> bool:
+    from ignition.preparation.checkpoint_source import source_for
+
+    snapshot = Path(snapshot).resolve()
+    source = source_for(snapshot)
+    if source is not None:
+        files = set(source.files)
+        return ("config.json" in files) and ("model.safetensors.index.json" in files)
+    return snapshot.is_dir() and (snapshot / "config.json").is_file() and (snapshot / "model.safetensors.index.json").is_file()
+
+
+def _read_snapshot_bytes(snapshot: Path, rel: str, source) -> bytes:
+    if source is not None:
+        size = int(source.files[rel]["bytes"])
+        out = bytearray()
+        pos = 0
+        while pos < size:
+            step = min(4 << 20, size - pos)
+            out.extend(source.read(rel, pos, step))
+            pos += step
+        return bytes(out)
+    return (snapshot / rel).read_bytes()
+
+
+def _read_st_tensor_small(snapshot: Path, rel_shard: str, tensor_name: str, source) -> torch.Tensor:
+    path = snapshot / rel_shard
+    if source is not None:
+        rel = source.name(path)
+        hlen = struct.unpack("<Q", source.read(rel, 0, 8))[0]
+        hdr_bytes = bytearray()
+        pos = 0
+        while pos < hlen:
+            step = min(4 << 20, hlen - pos)
+            hdr_bytes.extend(source.read(rel, 8 + pos, step))
+            pos += step
+        hdr = json.loads(hdr_bytes.decode("utf-8"))
+        meta = hdr[tensor_name]
+        o0, o1 = meta["data_offsets"]
+        raw = bytes(source.read(rel, 8 + hlen + o0, o1 - o0))
+    else:
+        with open(path, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            meta = hdr[tensor_name]
+            o0, o1 = meta["data_offsets"]
+            f.seek(8 + hlen + o0)
+            raw = f.read(o1 - o0)
+    dt_map = {"I64": torch.int64, "I32": torch.int32, "F32": torch.float32, "BF16": torch.bfloat16}
+    return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(dt_map[meta["dtype"]]).reshape(meta["shape"]).clone()
+
+
+def _load_safetensors_config(snapshot: Path, source) -> Qwen4Config:
+    raw_cfg = json.loads(_read_snapshot_bytes(snapshot, "config.json", source).decode("utf-8"))
+    tc = raw_cfg.get("text_config", raw_cfg)
+    idx = json.loads(_read_snapshot_bytes(snapshot, "model.safetensors.index.json", source).decode("utf-8"))
+    wm = idx["weight_map"]
+
+    eos_token_id = 248046
+    try:
+        gen_cfg = json.loads(_read_snapshot_bytes(snapshot, "generation_config.json", source).decode("utf-8"))
+        e = gen_cfg.get("eos_token_id")
+        if isinstance(e, list) and e:
+            eos_token_id = int(e[0])
+        elif isinstance(e, int):
+            eos_token_id = int(e)
+    except Exception:
+        pass
+
+    hidden = int(tc["hidden_size"])
+    num_layers = int(tc["num_hidden_layers"])
+    layer_types = tuple(str(x) for x in tc["layer_types"])
+    rope_p = tc.get("rope_parameters", {})
+    head_dim = int(tc["head_dim"])
+    partial = float(rope_p.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25)))
+    rope_dim = int(round(head_dim * partial))
+    rope_theta = float(rope_p.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+    rope_sec = tuple(int(x) for x in rope_p.get("mrope_section", [11, 11, 10])[:3])
+
+    ple_raw = tc.get("ple_layer_ids", [])
+    # HF config uses 1-based ple_layer_ids (e.g. [2] -> model.language_model.layers.1.ple.*)
+    ple_layers = tuple(
+        (int(x) - 1) if f"model.language_model.layers.{int(x) - 1}.ple.key_proj.weight" in wm else int(x)
+        for x in ple_raw
+    )
+    ple_ngram_size = int(tc.get("ngram_size", 3))
+    ple_heads_per_ngram = int(tc.get("heads_per_ngram", 8))
+    ple_num_heads = (ple_ngram_size - 1) * ple_heads_per_ngram if ple_layers else 0
+    ple_vocab_sizes: tuple[int, ...] = ()
+    ple_offsets: tuple[int, ...] = ()
+    ple_multipliers: tuple[int, ...] = ()
+    if ple_layers:
+        ple_vocab_sizes = _next_primes(int(tc.get("ngram_vocab_size_base", 10_000_000)), ple_num_heads)
+        offs = []
+        acc = 0
+        for sz in ple_vocab_sizes:
+            offs.append(acc)
+            acc += sz
+        ple_offsets = tuple(offs)
+        mul_key = f"model.language_model.layers.{ple_layers[0]}.ple.ple_embedding.layer_multipliers"
+        if mul_key in wm:
+            ple_multipliers = tuple(int(x) for x in _read_st_tensor_small(snapshot, wm[mul_key], mul_key, source).tolist())
+
+    ssm_k_heads = int(tc["linear_num_key_heads"])
+    ssm_v_heads = int(tc["linear_num_value_heads"])
+    ssm_hdim = int(tc["linear_key_head_dim"])
+
+    return Qwen4Config(
+        name="Qwen4-35B-A3B",
+        architecture=str((raw_cfg.get("architectures") or ["Qwen4MoeForConditionalGeneration"])[0]),
+        hidden=hidden,
+        layers=num_layers,
+        nextn_layers=int(tc.get("mtp_num_hidden_layers", 0)),
+        num_heads=int(tc["num_attention_heads"]),
+        num_kv_heads=int(tc["num_key_value_heads"]),
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        rope_theta=rope_theta,
+        rotary_sections=rope_sec,
+        rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+        vocab_size=int(tc["vocab_size"]),
+        context_length=min(int(tc.get("max_position_embeddings", 131072)), 131072),
+        hc_count=int(tc.get("hc_count", 4)),
+        hc_low_rank=int(tc.get("hc_lowrank", 256)),
+        num_experts=int(tc["num_experts"]),
+        experts_per_token=int(tc["num_experts_per_tok"]),
+        expert_intermediate=int(tc["moe_intermediate_size"]),
+        shared_intermediate=int(tc.get("shared_expert_intermediate_size", 512)),
+        ssm_conv_kernel=int(tc.get("linear_conv_kernel_dim", 4)),
+        ssm_head_dim=ssm_hdim,
+        ssm_num_k_heads=ssm_k_heads,
+        ssm_num_v_heads=ssm_v_heads,
+        ssm_inner_size=ssm_v_heads * ssm_hdim,
+        layer_types=layer_types,
+        indexer_heads=int(tc.get("indexer_n_heads", 4)),
+        indexer_head_dim=int(tc.get("indexer_head_dim", 128)),
+        indexer_top_k=int(tc.get("indexer_budget", 2048)),
+        indexer_compress_ratio=int(tc.get("indexer_compress_ratio", 4)),
+        ple_layers=ple_layers,
+        ple_ngram_size=ple_ngram_size,
+        ple_heads_per_ngram=ple_heads_per_ngram,
+        ple_head_dim=int(tc.get("ple_embed_dim", 2048)) // max(1, ple_num_heads) if ple_num_heads else 128,
+        ple_conv_kernel=int(tc.get("ple_conv_kernel_size", 4)),
+        ple_eos_token_id=int(tc.get("eos_token_id", 248044)),
+        ple_multipliers=ple_multipliers,
+        ple_head_offsets=ple_offsets,
+        ple_head_vocab_sizes=ple_vocab_sizes,
+        eos_token_id=eos_token_id,
+    )
+
+
 def load_config(snapshot: Path) -> Qwen4Config:
     from ignition.preparation.checkpoint_source import source_for
 
     snapshot = Path(snapshot).resolve()
     source = source_for(snapshot)
+    if is_safetensors_checkpoint(snapshot):
+        return _load_safetensors_config(snapshot, source)
     gguf_path = find_main_gguf(snapshot)
     meta = {}
     with _SourceBufferedReader(gguf_path, source) as f:

@@ -58,7 +58,7 @@ from hyperflare_jetson_recipes.recipes.inkling2_mini_nvfp4.dspark_pp import (
 )
 from hyperflare_jetson_recipes.recipes.ternary_bonsai.tokenizer_export import materialize_gguf_frontend_assets
 
-from .config import PAGE_TOKENS, find_main_gguf, load_config
+from .config import PAGE_TOKENS, find_main_gguf, is_safetensors_checkpoint, load_config
 from .contract import prepare_contract
 from .decoder import PreparedQwen4Decoder
 from .dflash2 import (
@@ -699,15 +699,33 @@ def prepare(
     release_unused()
 
     if rank == 0:
-        gguf_path = find_main_gguf(snapshot)
-        asset_dir = gguf_path.parent / ".qwen4-frontend-assets"
-        _, assets_map = materialize_gguf_frontend_assets(gguf_path, asset_dir)
+        if is_safetensors_checkpoint(snapshot):
+            import shutil
+            src_tok = (snapshot / "tokenizer-compat") if (snapshot / "tokenizer-compat" / "tokenizer.json").is_file() else snapshot
+            asset_dir = snapshot.parent / f".{snapshot.name}-frontend-assets"
+            asset_dir.mkdir(parents=True, exist_ok=True)
+            assets_map = {}
+            for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+                src_f = src_tok / fname
+                if src_f.is_file():
+                    shutil.copy2(src_f, asset_dir / fname)
+            for key, fname in (("tokenizer", "tokenizer.json"), ("chat_template", "chat_template.jinja")):
+                dst_f = asset_dir / fname
+                if dst_f.is_file():
+                    assets_map[key] = {
+                        "path": str(dst_f),
+                        "sha256": hashlib.sha256(dst_f.read_bytes()).hexdigest(),
+                    }
+        else:
+            gguf_path = find_main_gguf(snapshot)
+            asset_dir = gguf_path.parent / ".qwen4-frontend-assets"
+            _, assets_map = materialize_gguf_frontend_assets(gguf_path, asset_dir)
         tpl_file = asset_dir / "chat_template.jinja"
         if tpl_file.is_file():
             tpl = tpl_file.read_text(encoding="utf-8")
             if "{%- mark -%}" not in tpl:
-                tpl = tpl.replace("{{- '<|im_end|>\\n' -}}", "{{- '<|im_end|>\\n' -}}{%- mark -%}")
-                tpl = tpl.replace("'<|im_end|>\\n' -}}", "'<|im_end|>\\n' -}}{%- mark -%}")
+                tpl = tpl.replace("{{- '<|im_end|>\n' -}}", "{{- '<|im_end|>\n' -}}{%- mark -%}")
+                tpl = tpl.replace("'<|im_end|>\n' -}}", "'<|im_end|>\n' -}}{%- mark -%}")
                 tpl = tpl.replace("{{- '<|im_end|>' -}}", "{{- '<|im_end|>' -}}{%- mark -%}")
                 tpl_file.write_text(tpl, encoding="utf-8")
                 assets_map["chat_template"] = {

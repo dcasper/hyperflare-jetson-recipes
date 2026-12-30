@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import json
 import os
 from typing import TYPE_CHECKING
 from pathlib import Path
@@ -36,7 +37,9 @@ from .config import (
     _SourceBufferedReader,
     _read_gguf_str,
     _read_gguf_val,
+    _read_snapshot_bytes,
     find_main_gguf,
+    is_safetensors_checkpoint,
     load_config,
     owned_layers,
 )
@@ -295,6 +298,238 @@ def _stream_pack_moe_experts(
     )
 
 
+
+_ST_DT_MAP: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F8_E4M3": torch.float8_e4m3fn,
+}
+
+
+class SafetensorsStreamReader:
+    """Non-mmap sharded safetensors reader supporting local os.pread (+ DONTNEED) and Ignition SourceClient."""
+
+    CHUNK_BYTES = 4 << 20
+
+    def __init__(self, snapshot: Path):
+        self.snapshot = Path(snapshot).resolve()
+        self.source = source_for(self.snapshot)
+        idx = json.loads(_read_snapshot_bytes(self.snapshot, "model.safetensors.index.json", self.source).decode("utf-8"))
+        self.weight_map: dict[str, str] = idx["weight_map"]
+        self._headers: dict[str, tuple[dict, int]] = {}
+        self._fds: dict[str, int] = {}
+
+    def close(self) -> None:
+        for fd in self._fds.values():
+            try:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            os.close(fd)
+        self._fds.clear()
+
+    def __enter__(self) -> SafetensorsStreamReader:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+    def _get_fd(self, shard: str) -> int:
+        fd = self._fds.get(shard)
+        if fd is None:
+            fd = os.open(str(self.snapshot / shard), os.O_RDONLY)
+            self._fds[shard] = fd
+        return fd
+
+    def _read_exact(self, shard: str, offset: int, nbytes: int) -> bytearray:
+        if self.source is not None:
+            rel = self.source.name(self.snapshot / shard)
+            out = bytearray(nbytes)
+            pos = 0
+            while pos < nbytes:
+                step = min(self.CHUNK_BYTES, nbytes - pos)
+                out[pos : pos + step] = self.source.read(rel, offset + pos, step)
+                pos += step
+            return out
+        fd = self._get_fd(shard)
+        out = bytearray(nbytes)
+        mv = memoryview(out)
+        pos = 0
+        while pos < nbytes:
+            chunk = os.pread(fd, min(self.CHUNK_BYTES, nbytes - pos), offset + pos)
+            if not chunk:
+                raise EOFError(f"short read on {shard} at {offset + pos}")
+            mv[pos : pos + len(chunk)] = chunk
+            pos += len(chunk)
+        try:
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(fd, offset, nbytes, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+        return out
+
+    def _shard_header(self, shard: str) -> tuple[dict, int]:
+        cached = self._headers.get(shard)
+        if cached is not None:
+            return cached
+        hlen = struct.unpack("<Q", self._read_exact(shard, 0, 8))[0]
+        hdr = json.loads(bytes(self._read_exact(shard, 8, hlen)).decode("utf-8"))
+        res = (hdr, 8 + hlen)
+        self._headers[shard] = res
+        return res
+
+    def has_tensor(self, name: str) -> bool:
+        return name in self.weight_map
+
+    def tensor(self, name: str) -> torch.Tensor:
+        shard = self.weight_map[name]
+        hdr, base = self._shard_header(shard)
+        meta = hdr[name]
+        o0, o1 = meta["data_offsets"]
+        raw = self._read_exact(shard, base + o0, o1 - o0)
+        return torch.frombuffer(raw, dtype=torch.uint8).view(_ST_DT_MAP[meta["dtype"]]).reshape(meta["shape"]).clone()
+
+    def linear_f32(self, prefix: str, device: torch.device) -> torch.Tensor:
+        w = self.tensor(f"{prefix}.weight")
+        if self.has_tensor(f"{prefix}.weight_scale"):
+            s = self.tensor(f"{prefix}.weight_scale")
+            N, K = int(w.shape[0]), int(w.shape[1])
+            wg = w.to(device)
+            sg = s.to(device)
+            sc = torch.pow(2.0, sg.to(torch.int32) - 127).unsqueeze(-1)
+            out = (wg.float().view(N, K // 32, 32) * sc).reshape(N, K).cpu()
+            del wg, sg, sc
+            return out
+        return w.float()
+
+    def pack_mxfp8_or_bf16_q4_chunked(self, prefix: str, device: torch.device, name: str) -> Q4Weight:
+        from hyperflare_jetson_recipes.components.inkling2_sm87 import _inkling2_ext
+
+        w = self.tensor(f"{prefix}.weight")
+        has_sc = self.has_tensor(f"{prefix}.weight_scale")
+        s = self.tensor(f"{prefix}.weight_scale") if has_sc else None
+        N, K = int(w.shape[0]), int(w.shape[1])
+        if N <= 16384 and not has_sc:
+            return _pack_q4_gpu(w.float(), device, name)
+        bpr = K // 32
+        qs_all = persistent_empty((N * bpr * 4,), torch.int32, device)
+        sc_all = persistent_empty((N * bpr,), torch.float16, device)
+        ext = _inkling2_ext()
+        chunk = 8192
+        for r0 in range(0, N, chunk):
+            r1 = min(r0 + chunk, N)
+            if has_sc and s is not None:
+                wg = w[r0:r1].to(device)
+                sg = s[r0:r1].to(device)
+                sc = torch.pow(2.0, sg.to(torch.int32) - 127).unsqueeze(-1)
+                w_bf16 = (wg.float().view(r1 - r0, bpr, 32) * sc).to(torch.bfloat16).reshape(r1 - r0, K).contiguous()
+                del wg, sg, sc
+            else:
+                w_bf16 = w[r0:r1].to(device=device, dtype=torch.bfloat16).contiguous()
+            b0, b1 = r0 * bpr, r1 * bpr
+            ext.quantize_bf16_to_q4_0(w_bf16, qs_all[b0 * 4 : b1 * 4], sc_all[b0:b1])
+            del w_bf16
+        return Q4Weight(name=name, qs=qs_all, scales=sc_all, out_features=N, in_features=K)
+
+
+_NVFP4_LUT_F32 = torch.tensor(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=torch.float32,
+)
+
+
+def _deq_nvfp4_gpu(w_u8: torch.Tensor, s_u8: torch.Tensor, s2: float) -> torch.Tensor:
+    N, K2 = int(w_u8.shape[0]), int(w_u8.shape[1])
+    lut = _NVFP4_LUT_F32.to(w_u8.device)
+    lo = lut[(w_u8 & 0xF).long()]
+    hi = lut[((w_u8 >> 4) & 0xF).long()]
+    vals = torch.stack((lo, hi), dim=-1).reshape(N, (K2 * 2) // 16, 16)
+    sc = s_u8.view(torch.float8_e4m3fn).float().unsqueeze(-1)
+    return (vals * sc * float(s2)).reshape(N, K2 * 2)
+
+
+def _stream_pack_moe_experts_safetensors(
+    reader: SafetensorsStreamReader,
+    prefix: str,
+    cfg: Qwen4Config,
+    quant_mode: str,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load native W4A16_NVFP4 experts directly (zero re-quant for nvfp4, direct GPU conversion for q3/q2!)."""
+    E, H, I = cfg.num_experts, cfg.hidden, cfg.expert_intermediate
+    q_bytes_per_16 = {"nvfp4": 8, "q3": 6, "q2": 4}[quant_mode]
+    w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device)
+    w13_s = persistent_empty((E, 2 * I, H // 16), torch.uint8, device)
+    w13_outer_cpu = torch.empty((E,), dtype=torch.float32)
+
+    w2_q = persistent_empty((E, H, (I // 16) * q_bytes_per_16), torch.uint8, device)
+    w2_s = persistent_empty((E, H, I // 16), torch.uint8, device)
+    w2_outer_cpu = torch.empty((E,), dtype=torch.float32)
+
+    for e in range(E):
+        ep = f"{prefix}experts.{e}."
+        gq = reader.tensor(f"{ep}gate_proj.weight").to(device)
+        gs = reader.tensor(f"{ep}gate_proj.weight_scale").view(torch.uint8).to(device)
+        s2g = float(reader.tensor(f"{ep}gate_proj.weight_scale_2").float().item())
+        uq = reader.tensor(f"{ep}up_proj.weight").to(device)
+        us = reader.tensor(f"{ep}up_proj.weight_scale").view(torch.uint8).to(device)
+        s2u = float(reader.tensor(f"{ep}up_proj.weight_scale_2").float().item())
+
+        if abs(s2g - s2u) <= 1e-12 * max(1.0, abs(s2g)):
+            nv13_q = torch.stack((gq, uq), dim=1).reshape(2 * I, H // 2).contiguous()
+            nv13_s = torch.stack((gs, us), dim=1).reshape(2 * I, H // 16).contiguous()
+            if quant_mode == "nvfp4":
+                w13_q[e].copy_(nv13_q)
+                w13_s[e].copy_(nv13_s)
+            elif quant_mode == "q3":
+                nvfp4_to_q3_b16(nv13_q, nv13_s, w13_q[e], w13_s[e])
+            else:
+                nvfp4_to_q2_b16(nv13_q, nv13_s, w13_q[e], w13_s[e])
+            w13_outer_cpu[e] = s2g
+            del nv13_q, nv13_s
+        else:
+            gf = _deq_nvfp4_gpu(gq, gs, s2g)
+            uf = _deq_nvfp4_gpu(uq, us, s2u)
+            w13_f = torch.stack((gf, uf), dim=1).reshape(2 * I, H).contiguous()
+            w13_outer_cpu[e] = _pack_f32_to_moe_format(w13_f, quant_mode, w13_q[e], w13_s[e])
+            del gf, uf, w13_f
+        del gq, gs, uq, us
+
+        dq = reader.tensor(f"{ep}down_proj.weight").to(device)
+        ds = reader.tensor(f"{ep}down_proj.weight_scale").view(torch.uint8).to(device)
+        s2d = float(reader.tensor(f"{ep}down_proj.weight_scale_2").float().item())
+        if quant_mode == "nvfp4":
+            w2_q[e].copy_(dq)
+            w2_s[e].copy_(ds)
+        elif quant_mode == "q3":
+            nvfp4_to_q3_b16(dq.contiguous(), ds.contiguous(), w2_q[e], w2_s[e])
+        else:
+            nvfp4_to_q2_b16(dq.contiguous(), ds.contiguous(), w2_q[e], w2_s[e])
+        w2_outer_cpu[e] = s2d
+        del dq, ds
+
+    return (
+        w13_q,
+        w13_s,
+        _persist(w13_outer_cpu, device, torch.float32),
+        w2_q,
+        w2_s,
+        _persist(w2_outer_cpu, device, torch.float32),
+    )
+
+
+def _gdn_v_perm(cfg: Qwen4Config) -> list[int]:
+    nk = cfg.ssm_num_k_heads
+    nv = cfg.ssm_num_v_heads
+    return torch.arange(nv).reshape(nk, nv // nk).t().reshape(-1).tolist()
+
+
 @weight_container((
     "eh_proj", "enorm", "hnorm",
     "hc_head_norm", "hc_head_down", "hc_head_up",
@@ -452,6 +687,16 @@ class Qwen4Weights:
         head_rank = 0 if head_on_rank0 else last_rank
         H = cfg.hidden
 
+        if is_safetensors_checkpoint(snapshot):
+            return cls._load_safetensors(
+                snapshot, cfg, device,
+                rank=rank, world_size=world_size, owned=owned,
+                head_on_rank0=head_on_rank0, head_rank=head_rank,
+                quant_mode_by_layer=quant_mode_by_layer,
+                load_mtp=load_mtp, mtp_quant_mode=mtp_quant_mode,
+                dflash_dir=dflash_dir,
+            )
+
         with GGUFStreamReader(snapshot) as reader:
             embed = None
             lm_head = None
@@ -604,6 +849,302 @@ class Qwen4Weights:
 
                 mw13_q, mw13_s, mw13_o, mw2_q, mw2_s, mw2_o = _stream_pack_moe_experts(
                     reader, p, cfg, mtp_quant_mode, device
+                )
+                mtp = Qwen4MTPWeights(
+                    quant_mode=mtp_quant_mode,
+                    eh_proj=eh_proj,
+                    enorm=enorm,
+                    hnorm=hnorm,
+                    hc_head_norm=m_hc_head_norm,
+                    hc_head_down=m_hc_head_down,
+                    hc_head_up=m_hc_head_up,
+                    hc_attn_norm=m_hc_attn_norm,
+                    hc_attn_down_inject=m_hc_attn_di,
+                    hc_attn_up=m_hc_attn_up,
+                    attn_q=m_attn_q,
+                    attn_kv=m_attn_kv,
+                    attn_q_norm=m_attn_q_norm,
+                    attn_k_norm=m_attn_k_norm,
+                    attn_out=m_attn_out,
+                    hc_ffn_norm=m_hc_ffn_norm,
+                    hc_ffn_down_inject=m_hc_ffn_di,
+                    hc_ffn_up=m_hc_ffn_up,
+                    router_w=m_router_w,
+                    w13_q=mw13_q,
+                    w13_s=mw13_s,
+                    w13_outer=mw13_o,
+                    w2_q=mw2_q,
+                    w2_s=mw2_s,
+                    w2_outer=mw2_o,
+                    sh_gate_up=m_sh_gu,
+                    sh_down=m_sh_down,
+                    sh_gate_inp=m_sh_gate_inp,
+                )
+                torch.cuda.empty_cache()
+
+        dflash = None
+        if dflash_dir is not None and rank == 0:
+            from .dflash2 import load_qwen4_dflash2_weights
+            dflash = load_qwen4_dflash2_weights(dflash_dir, device)
+            torch.cuda.empty_cache()
+
+        return cls(
+            config=cfg,
+            rank=rank,
+            world_size=world_size,
+            embed=embed,
+            hc_head_norm=hc_head_norm,
+            hc_head_down=hc_head_down,
+            hc_head_up=hc_head_up,
+            lm_head=lm_head,
+            mtp=mtp,
+            layers=tuple(layers),
+            head_on_rank0=head_on_rank0,
+            dflash=dflash,
+        )
+
+
+    @classmethod
+    def _load_safetensors(
+        cls,
+        snapshot: Path,
+        cfg: Qwen4Config,
+        device: torch.device,
+        *,
+        rank: int,
+        world_size: int,
+        owned: tuple[int, ...],
+        head_on_rank0: bool,
+        head_rank: int,
+        quant_mode_by_layer: dict[int, str],
+        load_mtp: bool,
+        mtp_quant_mode: str,
+        dflash_dir: Path | None,
+    ) -> Qwen4Weights:
+        H = cfg.hidden
+        pidx = _gdn_v_perm(cfg)
+        nv = cfg.ssm_num_v_heads
+        shd = cfg.ssm_head_dim
+        k_total = cfg.ssm_num_k_heads * shd
+
+        with SafetensorsStreamReader(snapshot) as reader:
+            embed = None
+            lm_head = None
+            if rank == 0:
+                emb_bf16 = reader.tensor("model.language_model.embed_tokens.weight").to(torch.bfloat16)
+                embed = _pack_q4_chunked(emb_bf16, device, "embed_tokens.weight")
+                del emb_bf16
+                lm_head = reader.pack_mxfp8_or_bf16_q4_chunked("lm_head", device, "lm_head.weight")
+
+            hc_head_norm = hc_head_down = hc_head_up = None
+            if rank == head_rank:
+                mp = "model.language_model.hyper_connection_mixer."
+                hc_head_norm = _persist(
+                    (1.0 + reader.tensor(f"{mp}hc_norm.weight").float()).reshape(cfg.hc_count, H),
+                    device, torch.bfloat16,
+                )
+                hc_head_down = _persist(reader.tensor(f"{mp}input_mix_weight_down.weight"), device, torch.bfloat16)
+                hc_head_up = _persist(reader.tensor(f"{mp}input_mix_weight_up.weight"), device, torch.bfloat16)
+
+            layers: list[Qwen4LayerWeights] = []
+            for il in owned:
+                kind = cfg.layer_types[il]
+                qm = quant_mode_by_layer[il]
+                p = f"model.language_model.layers.{il}."
+
+                ap = f"{p}attn_hyper_connection."
+                hc_attn_norm = _persist(
+                    (1.0 + reader.tensor(f"{ap}hc_norm.weight").float()).reshape(cfg.hc_count, H),
+                    device, torch.bfloat16,
+                )
+                hc_attn_down_inject = _pack_q4_gpu(
+                    torch.cat((reader.tensor(f"{ap}input_mix_weight_down.weight").float(),
+                               reader.tensor(f"{ap}block_inject_weight.weight").float()), dim=0),
+                    device, f"blk.{il}.hc_attn_down_inject",
+                )
+                hc_attn_up = _pack_q4_gpu(
+                    reader.tensor(f"{ap}input_mix_weight_up.weight").float(),
+                    device, f"blk.{il}.hc_attn_up",
+                )
+
+                fp = f"{p}mlp_hyper_connection."
+                hc_ffn_norm = _persist(
+                    (1.0 + reader.tensor(f"{fp}hc_norm.weight").float()).reshape(cfg.hc_count, H),
+                    device, torch.bfloat16,
+                )
+                hc_ffn_down_inject = _pack_q4_gpu(
+                    torch.cat((reader.tensor(f"{fp}input_mix_weight_down.weight").float(),
+                               reader.tensor(f"{fp}block_inject_weight.weight").float()), dim=0),
+                    device, f"blk.{il}.hc_ffn_down_inject",
+                )
+                hc_ffn_up = _pack_q4_gpu(
+                    reader.tensor(f"{fp}input_mix_weight_up.weight").float(),
+                    device, f"blk.{il}.hc_ffn_up",
+                )
+
+                ple_key = ple_value = ple_norm_key = ple_norm_query = ple_norm_conv = ple_conv1d = None
+                if il in cfg.ple_layers and reader.has_tensor(f"{p}ple.key_proj.weight"):
+                    pp = f"{p}ple."
+                    ple_key = _pack_q4_gpu(reader.tensor(f"{pp}key_proj.weight").float(), device, f"blk.{il}.ple_key")
+                    ple_value = _persist(reader.tensor(f"{pp}value_proj.weight"), device, torch.bfloat16)
+                    ple_norm_key = _persist((1.0 + reader.tensor(f"{pp}norm_key.weight").float()).reshape(cfg.hc_count, H), device, torch.bfloat16)
+                    ple_norm_query = _persist((1.0 + reader.tensor(f"{pp}norm_query.weight").float()).reshape(cfg.hc_count, H), device, torch.bfloat16)
+                    ple_norm_conv = _persist((1.0 + reader.tensor(f"{pp}norm_conv.weight").float()).reshape(cfg.hc_count, H), device, torch.bfloat16)
+                    ple_conv1d = _persist(reader.tensor(f"{pp}conv1d.weight").squeeze(1).float(), device, torch.float32)
+
+                wqkv_z = ssm_beta_alpha = ssm_conv1d = ssm_a = ssm_dt_bias = ssm_norm = ssm_out = None
+                wqkv_gate = attn_q_norm = attn_k_norm = attn_out = None
+
+                if kind == "linear_attention":
+                    lp = f"{p}linear_attn."
+                    wqkv = reader.linear_f32(f"{lp}in_proj_qkv", device)
+                    wz = reader.linear_f32(f"{lp}in_proj_z", device)
+                    wq_part = wqkv[:k_total]
+                    wk_part = wqkv[k_total : 2 * k_total]
+                    wv_part = wqkv[2 * k_total :].reshape(nv, shd, H)[pidx].reshape(nv * shd, H)
+                    wz_part = wz.reshape(nv, shd, H)[pidx].reshape(nv * shd, H)
+                    wqkv_z = _pack_q4_gpu(
+                        torch.cat((wq_part, wk_part, wv_part, wz_part), dim=0),
+                        device, f"blk.{il}.attn_qkv_gate",
+                    )
+                    del wqkv, wz, wq_part, wk_part, wv_part, wz_part
+
+                    wb = reader.linear_f32(f"{lp}in_proj_b", device)[pidx]
+                    wa = reader.linear_f32(f"{lp}in_proj_a", device)[pidx]
+                    ssm_beta_alpha = _persist(torch.cat((wb, wa), dim=0), device, torch.bfloat16)
+                    del wb, wa
+
+                    c1d = reader.tensor(f"{lp}conv1d.weight").squeeze(1).float()
+                    c1d_v = c1d[2 * k_total :].reshape(nv, shd, cfg.ssm_conv_kernel)[pidx].reshape(nv * shd, cfg.ssm_conv_kernel)
+                    ssm_conv1d = _persist(torch.cat((c1d[: 2 * k_total], c1d_v), dim=0), device, torch.float32)
+                    del c1d, c1d_v
+
+                    alog = reader.tensor(f"{lp}A_log").float()
+                    ssm_a = _persist((-torch.exp(alog))[pidx], device, torch.float32)
+                    ssm_dt_bias = _persist(reader.tensor(f"{lp}dt_bias").float()[pidx], device, torch.float32)
+                    # linear_attn.norm is direct w (NO +1!)
+                    ssm_norm = _persist(reader.tensor(f"{lp}norm.weight").float(), device, torch.float32)
+
+                    wo = reader.linear_f32(f"{lp}out_proj", device)
+                    wo_p = wo.reshape(H, nv, shd)[:, pidx, :].reshape(H, nv * shd).contiguous()
+                    ssm_out = _pack_q4_gpu(wo_p, device, f"blk.{il}.ssm_out")
+                    del wo, wo_p
+                else:
+                    sp = f"{p}self_attn."
+                    wq = reader.linear_f32(f"{sp}q_proj", device)
+                    wk = reader.linear_f32(f"{sp}k_proj", device)
+                    wv = reader.linear_f32(f"{sp}v_proj", device)
+                    wqkv_gate = _pack_q4_gpu(torch.cat((wq, wk, wv), dim=0), device, f"blk.{il}.attn_qkv_gate")
+                    del wq, wk, wv
+                    attn_q_norm = _persist(1.0 + reader.tensor(f"{sp}q_norm.weight").float(), device, torch.float32)
+                    attn_k_norm = _persist(1.0 + reader.tensor(f"{sp}k_norm.weight").float(), device, torch.float32)
+                    attn_out = _pack_q4_gpu(reader.linear_f32(f"{sp}o_proj", device), device, f"blk.{il}.attn_output")
+
+                mp = f"{p}mlp."
+                router_w = _persist(reader.tensor(f"{mp}gate.weight"), device, torch.bfloat16)
+                sh_g = reader.linear_f32(f"{mp}shared_expert.gate_proj", device)
+                sh_u = reader.linear_f32(f"{mp}shared_expert.up_proj", device)
+                sh_gate_up = _pack_q4_gpu(torch.cat((sh_g, sh_u), dim=0), device, f"blk.{il}.ffn_gate_up_shexp")
+                del sh_g, sh_u
+                sh_down = _pack_q4_gpu(reader.linear_f32(f"{mp}shared_expert.down_proj", device), device, f"blk.{il}.ffn_down_shexp")
+                sh_gate_inp = _persist(reader.tensor(f"{mp}shared_expert_gate.weight").reshape(H), device, torch.bfloat16)
+
+                w13_q, w13_s, w13_outer, w2_q, w2_s, w2_outer = _stream_pack_moe_experts_safetensors(
+                    reader, mp, cfg, qm, device,
+                )
+
+                layers.append(Qwen4LayerWeights(
+                    index=il,
+                    kind=kind,
+                    quant_mode=qm,
+                    hc_attn_norm=hc_attn_norm,
+                    hc_attn_down_inject=hc_attn_down_inject,
+                    hc_attn_up=hc_attn_up,
+                    hc_ffn_norm=hc_ffn_norm,
+                    hc_ffn_down_inject=hc_ffn_down_inject,
+                    hc_ffn_up=hc_ffn_up,
+                    ple_key=ple_key,
+                    ple_value=ple_value,
+                    ple_norm_key=ple_norm_key,
+                    ple_norm_query=ple_norm_query,
+                    ple_norm_conv=ple_norm_conv,
+                    ple_conv1d=ple_conv1d,
+                    wqkv_z=wqkv_z,
+                    ssm_beta_alpha=ssm_beta_alpha,
+                    ssm_conv1d=ssm_conv1d,
+                    ssm_a=ssm_a,
+                    ssm_dt_bias=ssm_dt_bias,
+                    ssm_norm=ssm_norm,
+                    ssm_out=ssm_out,
+                    wqkv_gate=wqkv_gate,
+                    attn_q_norm=attn_q_norm,
+                    attn_k_norm=attn_k_norm,
+                    attn_out=attn_out,
+                    router_w=router_w,
+                    w13_q=w13_q,
+                    w13_s=w13_s,
+                    w13_outer=w13_outer,
+                    w2_q=w2_q,
+                    w2_s=w2_s,
+                    w2_outer=w2_outer,
+                    sh_gate_up=sh_gate_up,
+                    sh_down=sh_down,
+                    sh_gate_inp=sh_gate_inp,
+                ))
+                torch.cuda.empty_cache()
+
+            mtp: Qwen4MTPWeights | None = None
+            if load_mtp and rank == 0 and reader.has_tensor("mtp.fc_embedding.weight"):
+                eh_proj = _pack_q4_gpu(
+                    torch.cat((reader.tensor("mtp.fc_embedding.weight").float(),
+                               reader.tensor("mtp.fc_hidden.weight").float()), dim=1),
+                    device, "blk.40.nextn.eh_proj",
+                )
+                enorm = _persist(1.0 + reader.tensor("mtp.pre_fc_norm_embedding.weight").float(), device, torch.bfloat16)
+                hnorm = _persist(1.0 + reader.tensor("mtp.pre_fc_norm_hidden.weight").float(), device, torch.bfloat16)
+                m_hc_head_norm = _persist(
+                    (1.0 + reader.tensor("mtp.hyper_connection_mixer.hc_norm.weight").float()).reshape(cfg.hc_count, H),
+                    device, torch.bfloat16,
+                )
+                m_hc_head_down = _pack_q4_gpu(reader.tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight").float(), device, "blk.40.nextn.hc_head_down")
+                m_hc_head_up = _pack_q4_gpu(reader.tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight").float(), device, "blk.40.nextn.hc_head_up")
+
+                ml = "mtp.layers.0."
+                m_hc_attn_norm = _persist((1.0 + reader.tensor(f"{ml}attn_hyper_connection.hc_norm.weight").float()).reshape(cfg.hc_count, H), device, torch.bfloat16)
+                m_hc_attn_di = _pack_q4_gpu(
+                    torch.cat((reader.tensor(f"{ml}attn_hyper_connection.input_mix_weight_down.weight").float(),
+                               reader.tensor(f"{ml}attn_hyper_connection.block_inject_weight.weight").float()), dim=0),
+                    device, "blk.40.hc_attn_down_inject",
+                )
+                m_hc_attn_up = _pack_q4_gpu(reader.tensor(f"{ml}attn_hyper_connection.input_mix_weight_up.weight").float(), device, "blk.40.hc_attn_up")
+
+                m_attn_q = _pack_q4_gpu(reader.linear_f32(f"{ml}self_attn.q_proj", device), device, "blk.40.attn_q")
+                wk = reader.linear_f32(f"{ml}self_attn.k_proj", device)
+                wv = reader.linear_f32(f"{ml}self_attn.v_proj", device)
+                m_attn_kv = _pack_q4_gpu(torch.cat((wk, wv), dim=0), device, "blk.40.attn_kv")
+                del wk, wv
+                m_attn_q_norm = _persist(1.0 + reader.tensor(f"{ml}self_attn.q_norm.weight").float(), device, torch.float32)
+                m_attn_k_norm = _persist(1.0 + reader.tensor(f"{ml}self_attn.k_norm.weight").float(), device, torch.float32)
+                m_attn_out = _pack_q4_gpu(reader.linear_f32(f"{ml}self_attn.o_proj", device), device, "blk.40.attn_output")
+
+                m_hc_ffn_norm = _persist((1.0 + reader.tensor(f"{ml}mlp_hyper_connection.hc_norm.weight").float()).reshape(cfg.hc_count, H), device, torch.bfloat16)
+                m_hc_ffn_di = _pack_q4_gpu(
+                    torch.cat((reader.tensor(f"{ml}mlp_hyper_connection.input_mix_weight_down.weight").float(),
+                               reader.tensor(f"{ml}mlp_hyper_connection.block_inject_weight.weight").float()), dim=0),
+                    device, "blk.40.hc_ffn_down_inject",
+                )
+                m_hc_ffn_up = _pack_q4_gpu(reader.tensor(f"{ml}mlp_hyper_connection.input_mix_weight_up.weight").float(), device, "blk.40.hc_ffn_up")
+
+                m_router_w = _persist(reader.tensor(f"{ml}mlp.gate.weight"), device, torch.bfloat16)
+                sh_g = reader.linear_f32(f"{ml}mlp.shared_expert.gate_proj", device)
+                sh_u = reader.linear_f32(f"{ml}mlp.shared_expert.up_proj", device)
+                m_sh_gu = _pack_q4_gpu(torch.cat((sh_g, sh_u), dim=0), device, "blk.40.ffn_gate_up_shexp")
+                del sh_g, sh_u
+                m_sh_down = _pack_q4_gpu(reader.linear_f32(f"{ml}mlp.shared_expert.down_proj", device), device, "blk.40.ffn_down_shexp")
+                m_sh_gate_inp = _persist(reader.tensor(f"{ml}mlp.shared_expert_gate.weight").reshape(H), device, torch.bfloat16)
+
+                mw13_q, mw13_s, mw13_o, mw2_q, mw2_s, mw2_o = _stream_pack_moe_experts_safetensors(
+                    reader, f"{ml}mlp.", cfg, mtp_quant_mode, device,
                 )
                 mtp = Qwen4MTPWeights(
                     quant_mode=mtp_quant_mode,
