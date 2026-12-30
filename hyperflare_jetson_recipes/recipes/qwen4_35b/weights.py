@@ -260,6 +260,7 @@ def _stream_pack_moe_experts(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     E, H, I = cfg.num_experts, cfg.hidden, cfg.expert_intermediate
     q_bytes_per_16 = {"nvfp4": 8, "q3": 6, "q2": 4}[quant_mode]
+    _trim_host_ram(device)
     w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device)
     w13_s = persistent_empty((E, 2 * I, H // 16), torch.uint8, device)
     w13_outer_cpu = torch.empty((E,), dtype=torch.float32)
@@ -309,6 +310,17 @@ _ST_DT_MAP: dict[str, torch.dtype] = {
     "I64": torch.int64,
     "F8_E4M3": torch.float8_e4m3fn,
 }
+
+
+def _trim_host_ram(device: torch.device | None = None) -> None:
+    import ctypes, gc
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+    if device is not None and device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 class SafetensorsStreamReader:
@@ -393,7 +405,26 @@ class SafetensorsStreamReader:
         meta = hdr[name]
         o0, o1 = meta["data_offsets"]
         raw = self._read_exact(shard, base + o0, o1 - o0)
-        return torch.frombuffer(raw, dtype=torch.uint8).view(_ST_DT_MAP[meta["dtype"]]).reshape(meta["shape"]).clone()
+        return torch.frombuffer(raw, dtype=torch.uint8).view(_ST_DT_MAP[meta["dtype"]]).reshape(meta["shape"])
+
+    def tensor_rows(self, name: str, r0: int, r1: int) -> torch.Tensor:
+        shard = self.weight_map[name]
+        hdr, base = self._shard_header(shard)
+        meta = hdr[name]
+        dt = _ST_DT_MAP[meta["dtype"]]
+        shape = list(meta["shape"])
+        row_elems = 1
+        for d in shape[1:]:
+            row_elems *= int(d)
+        row_bytes = row_elems * dt.itemsize
+        o0 = meta["data_offsets"][0] + r0 * row_bytes
+        raw = self._read_exact(shard, base + o0, (r1 - r0) * row_bytes)
+        return torch.frombuffer(raw, dtype=torch.uint8).view(dt).reshape([r1 - r0] + shape[1:])
+
+    def tensor_shape(self, name: str) -> tuple[int, ...]:
+        shard = self.weight_map[name]
+        hdr, _ = self._shard_header(shard)
+        return tuple(int(d) for d in hdr[name]["shape"])
 
     def linear_f32(self, prefix: str, device: torch.device) -> torch.Tensor:
         w = self.tensor(f"{prefix}.weight")
@@ -404,37 +435,46 @@ class SafetensorsStreamReader:
             sg = s.to(device)
             sc = torch.pow(2.0, sg.to(torch.int32) - 127).unsqueeze(-1)
             out = (wg.float().view(N, K // 32, 32) * sc).reshape(N, K).cpu()
-            del wg, sg, sc
+            del wg, sg, sc, w, s
             return out
-        return w.float()
+        out = w.float()
+        del w
+        return out
 
     def pack_mxfp8_or_bf16_q4_chunked(self, prefix: str, device: torch.device, name: str) -> Q4Weight:
         from hyperflare_jetson_recipes.components.inkling2_sm87 import _inkling2_ext
 
-        w = self.tensor(f"{prefix}.weight")
-        has_sc = self.has_tensor(f"{prefix}.weight_scale")
-        s = self.tensor(f"{prefix}.weight_scale") if has_sc else None
-        N, K = int(w.shape[0]), int(w.shape[1])
+        w_name = f"{prefix}.weight"
+        s_name = f"{prefix}.weight_scale"
+        has_sc = self.has_tensor(s_name)
+        N, K = self.tensor_shape(w_name)
         if N <= 16384 and not has_sc:
-            return _pack_q4_gpu(w.float(), device, name)
+            w = self.tensor(w_name)
+            res = _pack_q4_gpu(w.float(), device, name)
+            del w
+            return res
         bpr = K // 32
         qs_all = persistent_empty((N * bpr * 4,), torch.int32, device)
         sc_all = persistent_empty((N * bpr,), torch.float16, device)
         ext = _inkling2_ext()
-        chunk = 8192
+        chunk = 4096
         for r0 in range(0, N, chunk):
             r1 = min(r0 + chunk, N)
-            if has_sc and s is not None:
-                wg = w[r0:r1].to(device)
-                sg = s[r0:r1].to(device)
+            wc = self.tensor_rows(w_name, r0, r1)
+            if has_sc:
+                sc_raw = self.tensor_rows(s_name, r0, r1)
+                wg = wc.to(device)
+                sg = sc_raw.to(device)
                 sc = torch.pow(2.0, sg.to(torch.int32) - 127).unsqueeze(-1)
                 w_bf16 = (wg.float().view(r1 - r0, bpr, 32) * sc).to(torch.bfloat16).reshape(r1 - r0, K).contiguous()
-                del wg, sg, sc
+                del wg, sg, sc, sc_raw
             else:
-                w_bf16 = w[r0:r1].to(device=device, dtype=torch.bfloat16).contiguous()
+                w_bf16 = wc.to(device=device, dtype=torch.bfloat16).contiguous()
+            del wc
             b0, b1 = r0 * bpr, r1 * bpr
             ext.quantize_bf16_to_q4_0(w_bf16, qs_all[b0 * 4 : b1 * 4], sc_all[b0:b1])
             del w_bf16
+        _trim_host_ram(device)
         return Q4Weight(name=name, qs=qs_all, scales=sc_all, out_features=N, in_features=K)
 
 
@@ -464,6 +504,7 @@ def _stream_pack_moe_experts_safetensors(
     """Load native W4A16_NVFP4 experts directly (zero re-quant for nvfp4, direct GPU conversion for q3/q2!)."""
     E, H, I = cfg.num_experts, cfg.hidden, cfg.expert_intermediate
     q_bytes_per_16 = {"nvfp4": 8, "q3": 6, "q2": 4}[quant_mode]
+    _trim_host_ram(device)
     w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device)
     w13_s = persistent_empty((E, 2 * I, H // 16), torch.uint8, device)
     w13_outer_cpu = torch.empty((E,), dtype=torch.float32)
@@ -809,7 +850,7 @@ class Qwen4Weights:
                     sh_down=sh_down,
                     sh_gate_inp=sh_gate_inp,
                 ))
-                torch.cuda.empty_cache()
+                _trim_host_ram(device)
 
             mtp: Qwen4MTPWeights | None = None
             mtp_prefix = f"blk.{cfg.layers}."

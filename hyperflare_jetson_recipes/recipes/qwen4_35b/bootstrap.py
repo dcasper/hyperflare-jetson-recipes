@@ -258,7 +258,7 @@ def prepare(
             # PP=3 + MTP: R0 owns 0..10 (2 NVFP4 + 9 Q3 + blk.40 ~= 5.08 GiB),
             #             R1 owns 11..24 (4 NVFP4 + 10 Q3 ~= 5.57 GiB),
             #             R2 owns 25..39 (15 Q3 ~= 5.49 GiB). ZERO 2-bit trunk layers!
-            nvfp4_set = {0, 1, 11, 12, 13, 14}
+            nvfp4_set = {12, 13, 14, 15, 26, 27}
             quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
         else:
             nvfp4_set = {0, 1, 2, 3, 12, 13, 14, 15, 26, 27}
@@ -268,6 +268,26 @@ def prepare(
             if world_size == 2
             else ("nvfp4x8+q3" if dflash_enabled else ("nvfp4x6+q3" if mtp_enabled else "nvfp4+q3"))
         )
+    elif qm_req.startswith("nvfp4x") and qm_req[6:].isdigit():
+        n_nv = min(cfg.layers, max(0, int(qm_req[6:])))
+        # Balanced per-rank NVFP4 allocation for 12/14/14 PP=3 (keeps all 3 Nanos balanced within export RAM):
+        # Prioritizes sensitive boundary layers on R0 (0..3, 10..11), R1 (12..25), and R2 (36..39, 26..35).
+        r0_ord = [0, 1, 2, 3, 11, 10, 9, 8, 4, 5, 6, 7]
+        r1_ord = [12, 13, 14, 15, 25, 24, 16, 17, 18, 19, 20, 21, 22, 23]
+        r2_ord = [39, 38, 37, 36, 26, 27, 28, 29, 35, 34, 30, 31, 32, 33]
+        # Fill at 3:3:2 ratio (R1:R2:R0) so nvfp4x24 = 9 R1 + 9 R2 + 6 R0 (~5.80 / 5.80 / 5.61 GiB)
+        order = []
+        i0 = i1 = i2 = 0
+        while len(order) < cfg.layers:
+            for _ in range(3):
+                if i1 < len(r1_ord): order.append(r1_ord[i1]); i1 += 1
+            for _ in range(3):
+                if i2 < len(r2_ord): order.append(r2_ord[i2]); i2 += 1
+            for _ in range(2):
+                if i0 < len(r0_ord): order.append(r0_ord[i0]); i0 += 1
+        nvfp4_set = set(order[:n_nv])
+        quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
+        default_qm = f"nvfp4x{len(nvfp4_set)}+q3"
     else:
         default_qm = qm_req
         quant_mode_by_layer = {i: default_qm for i in range(cfg.layers)}

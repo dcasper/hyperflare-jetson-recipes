@@ -92,7 +92,7 @@ def owned_layers(rank: int, world_size: int, num_layers: int = 40, *, mtp: bool 
         return tuple(range(0, split)) if rank == 0 else tuple(range(split, num_layers))
     if world_size == 3:
         if num_layers == 40:
-            splits = ((0, 11), (11, 25), (25, 40)) if mtp else ((0, 12), (12, 26), (26, 40))
+            splits = ((0, 12), (12, 26), (26, 40))
         else:
             s0 = max(1, num_layers // 3 - (2 if mtp else 1))
             rem = num_layers - s0
