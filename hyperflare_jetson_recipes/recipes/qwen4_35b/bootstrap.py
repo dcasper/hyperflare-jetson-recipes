@@ -131,6 +131,15 @@ class Qwen4Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="Directory with DFlash-2 safetensors drafter (config.json + model.safetensors); 'off' uses native blk.40 MTP",
     )
+    mtp_source: str = param(
+        "auto",
+        flag="--mtp-source",
+        group="advanced options",
+        metavar="PATH",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="Optional checkpoint directory override for blk.40 MTP weights on Rank 0 ('auto' uses main checkpoint)",
+    )
 
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Qwen4Parameters:
         resolved = super().resolve(args, configuration, alias, context)
@@ -265,6 +274,8 @@ def prepare(
 
     spec_tag = "+dflash2" if dflash_enabled else ("+mtp" if mtp_enabled else "")
     with phase(progress, f"Load Qwen4-35B-A3B ({default_qm}{spec_tag}) rank {rank}/{world_size} weights"), transient_ctx():
+        mtp_src_raw = str(config.parameters.mtp_source).strip()
+        mtp_source_path = None if mtp_src_raw.lower() in ("", "auto", "off", "none") else Path(mtp_src_raw)
         weights = Qwen4Weights.load(
             snapshot, device,
             rank=rank, world_size=world_size,
@@ -273,6 +284,7 @@ def prepare(
             mtp_quant_mode=mtp_quant,
             head_on_rank0=True if spec_enabled else False,
             dflash_dir=dflash_dir_path,
+            mtp_source=mtp_source_path,
         )
         torch.cuda.synchronize(device)
     if mtp_enabled and rank == 0 and weights.mtp is None:

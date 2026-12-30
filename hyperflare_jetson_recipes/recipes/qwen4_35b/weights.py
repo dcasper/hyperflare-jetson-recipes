@@ -676,6 +676,7 @@ class Qwen4Weights:
         mtp_quant_mode: str = "q2",
         head_on_rank0: bool | None = None,
         dflash_dir: Path | None = None,
+        mtp_source: Path | None = None,
     ) -> Qwen4Weights:
         cfg = load_config(snapshot)
         owned = owned_layers(rank, world_size, cfg.layers, mtp=load_mtp)
@@ -695,6 +696,7 @@ class Qwen4Weights:
                 quant_mode_by_layer=quant_mode_by_layer,
                 load_mtp=load_mtp, mtp_quant_mode=mtp_quant_mode,
                 dflash_dir=dflash_dir,
+                mtp_source=mtp_source,
             )
 
         with GGUFStreamReader(snapshot) as reader:
@@ -920,6 +922,7 @@ class Qwen4Weights:
         load_mtp: bool,
         mtp_quant_mode: str,
         dflash_dir: Path | None,
+        mtp_source: Path | None = None,
     ) -> Qwen4Weights:
         H = cfg.hidden
         pidx = _gdn_v_perm(cfg)
@@ -1094,7 +1097,54 @@ class Qwen4Weights:
                 torch.cuda.empty_cache()
 
             mtp: Qwen4MTPWeights | None = None
-            if load_mtp and rank == 0 and reader.has_tensor("mtp.fc_embedding.weight"):
+            if load_mtp and rank == 0 and mtp_source is not None and not is_safetensors_checkpoint(mtp_source):
+                with GGUFStreamReader(mtp_source) as mreader:
+                    p = f"blk.{cfg.layers}."
+                    if f"{p}nextn.eh_proj.weight" in mreader.tensors:
+                        eh_proj = _pack_q4_gpu(mreader.tensor_f32(f"{p}nextn.eh_proj.weight"), device, f"{p}nextn.eh_proj")
+                        enorm = _persist(mreader.tensor_f32(f"{p}nextn.enorm.weight"), device, torch.bfloat16)
+                        hnorm = _persist(mreader.tensor_f32(f"{p}nextn.hnorm.weight"), device, torch.bfloat16)
+                        m_hc_head_norm = _persist(mreader.tensor_f32(f"{p}nextn.hc_head_norm.weight").reshape(cfg.hc_count, H), device, torch.bfloat16)
+                        m_hc_head_down = _pack_q4_gpu(mreader.tensor_f32(f"{p}nextn.hc_head_down.weight"), device, f"{p}nextn.hc_head_down")
+                        m_hc_head_up = _pack_q4_gpu(mreader.tensor_f32(f"{p}nextn.hc_head_up.weight"), device, f"{p}nextn.hc_head_up")
+                        m_hc_attn_norm = _persist(mreader.tensor_f32(f"{p}hc_attn_norm.weight").reshape(cfg.hc_count, H), device, torch.bfloat16)
+                        m_hc_attn_di = _pack_q4_gpu(mreader.tensor_f32(f"{p}hc_attn_down_inject.weight"), device, f"{p}hc_attn_down_inject")
+                        m_hc_attn_up = _pack_q4_gpu(mreader.tensor_f32(f"{p}hc_attn_up.weight"), device, f"{p}hc_attn_up")
+                        m_attn_q = _pack_q4_gpu(mreader.tensor_f32(f"{p}attn_q.weight"), device, f"{p}attn_q")
+                        wk = mreader.tensor_f32(f"{p}attn_k.weight")
+                        wv = mreader.tensor_f32(f"{p}attn_v.weight")
+                        m_attn_kv = _pack_q4_gpu(torch.cat((wk, wv), dim=0), device, f"{p}attn_kv")
+                        del wk, wv
+                        m_attn_q_norm = _persist(mreader.tensor_f32(f"{p}attn_q_norm.weight"), device, torch.float32)
+                        m_attn_k_norm = _persist(mreader.tensor_f32(f"{p}attn_k_norm.weight"), device, torch.float32)
+                        m_attn_out = _pack_q4_gpu(mreader.tensor_f32(f"{p}attn_output.weight"), device, f"{p}attn_output")
+                        m_hc_ffn_norm = _persist(mreader.tensor_f32(f"{p}hc_ffn_norm.weight").reshape(cfg.hc_count, H), device, torch.bfloat16)
+                        m_hc_ffn_di = _pack_q4_gpu(mreader.tensor_f32(f"{p}hc_ffn_down_inject.weight"), device, f"{p}hc_ffn_down_inject")
+                        m_hc_ffn_up = _pack_q4_gpu(mreader.tensor_f32(f"{p}hc_ffn_up.weight"), device, f"{p}hc_ffn_up")
+                        m_router_w = _persist(mreader.tensor_f32(f"{p}ffn_gate_inp.weight"), device, torch.bfloat16)
+                        sh_g = mreader.tensor_f32(f"{p}ffn_gate_shexp.weight")
+                        sh_u = mreader.tensor_f32(f"{p}ffn_up_shexp.weight")
+                        m_sh_gu = _pack_q4_gpu(torch.cat((sh_g, sh_u), dim=0), device, f"{p}ffn_gate_up_shexp")
+                        del sh_g, sh_u
+                        m_sh_down = _pack_q4_gpu(mreader.tensor_f32(f"{p}ffn_down_shexp.weight"), device, f"{p}ffn_down_shexp")
+                        m_sh_gate_inp = _persist(mreader.tensor_f32(f"{p}ffn_gate_inp_shexp.weight"), device, torch.bfloat16)
+                        mw13_q, mw13_s, mw13_o, mw2_q, mw2_s, mw2_o = _stream_pack_moe_experts(
+                            mreader, p, cfg, mtp_quant_mode, device
+                        )
+                        mtp = Qwen4MTPWeights(
+                            quant_mode=mtp_quant_mode,
+                            eh_proj=eh_proj, enorm=enorm, hnorm=hnorm,
+                            hc_head_norm=m_hc_head_norm, hc_head_down=m_hc_head_down, hc_head_up=m_hc_head_up,
+                            hc_attn_norm=m_hc_attn_norm, hc_attn_down_inject=m_hc_attn_di, hc_attn_up=m_hc_attn_up,
+                            attn_q=m_attn_q, attn_kv=m_attn_kv, attn_q_norm=m_attn_q_norm, attn_k_norm=m_attn_k_norm, attn_out=m_attn_out,
+                            hc_ffn_norm=m_hc_ffn_norm, hc_ffn_down_inject=m_hc_ffn_di, hc_ffn_up=m_hc_ffn_up,
+                            router_w=m_router_w,
+                            w13_q=mw13_q, w13_s=mw13_s, w13_outer=mw13_o,
+                            w2_q=mw2_q, w2_s=mw2_s, w2_outer=mw2_o,
+                            sh_gate_up=m_sh_gu, sh_down=m_sh_down, sh_gate_inp=m_sh_gate_inp,
+                        )
+                        torch.cuda.empty_cache()
+            elif load_mtp and rank == 0 and reader.has_tensor("mtp.fc_embedding.weight"):
                 eh_proj = _pack_q4_gpu(
                     torch.cat((reader.tensor("mtp.fc_embedding.weight").float(),
                                reader.tensor("mtp.fc_hidden.weight").float()), dim=1),
