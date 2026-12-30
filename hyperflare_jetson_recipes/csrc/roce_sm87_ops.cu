@@ -67,6 +67,7 @@ __global__ void roce_sm87_pp_exchange_kernel(
     int32_t static_send_bytes,
     int32_t static_recv_bytes,
     int32_t row_bytes,
+    int32_t recv_row_bytes,
     int32_t do_send,
     int32_t do_recv,
     int32_t dst_mask,
@@ -96,9 +97,10 @@ __global__ void roce_sm87_pp_exchange_kernel(
                 sb = ((m * row_bytes) + 15) & ~15;
             }
         }
-        if (do_recv && d_recv_m != nullptr && row_bytes > 0) {
+        int32_t eff_recv_rb = (recv_row_bytes > 0) ? recv_row_bytes : row_bytes;
+        if (do_recv && d_recv_m != nullptr && eff_recv_rb > 0) {
             int32_t m = *d_recv_m;
-            rb = (m <= 0) ? 0 : (((m * row_bytes) + 15) & ~15);
+            rb = (m <= 0) ? 0 : (((m * eff_recv_rb) + 15) & ~15);
         }
 
         if (!do_send || sb < 16) sb = 16;
@@ -382,7 +384,8 @@ void roce_sm87_pp_exchange(
     int64_t static_recv_bytes,
     int64_t row_bytes,
     int64_t dst_mask,
-    int64_t spin_limit
+    int64_t spin_limit,
+    int64_t recv_row_bytes = 0
 ) {
     const uint8_t * s_ptr = send_tensor.has_value()
         ? reinterpret_cast<const uint8_t *>(send_tensor->data_ptr())
@@ -401,7 +404,7 @@ void roce_sm87_pp_exchange(
         sm_ptr, rm_ptr,
         send_off, recv_off, flag_off, ctrl_off, slot_bytes,
         (int32_t)self_rank, (int32_t)world_size, (int32_t)peer_rank, (int32_t)n_rails,
-        (int32_t)static_send_bytes, (int32_t)static_recv_bytes, (int32_t)row_bytes,
+        (int32_t)static_send_bytes, (int32_t)static_recv_bytes, (int32_t)row_bytes, (int32_t)recv_row_bytes,
         send_tensor.has_value() ? 1 : 0,
         recv_tensor.has_value() ? 1 : 0,
         (int32_t)dst_mask,
@@ -498,7 +501,14 @@ void roce_sm87_copy_row_cond(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("pp_exchange", &roce_sm87_pp_exchange,
-          "SM87 ABI-15 CUDA-graph-capturable unicast/pipeline exchange");
+          "SM87 ABI-15 CUDA-graph-capturable unicast/pipeline exchange",
+          py::arg("send_tensor"), py::arg("recv_tensor"), py::arg("region_ptr"), py::arg("d_seq"),
+          py::arg("d_send_m"), py::arg("d_recv_m"),
+          py::arg("send_off"), py::arg("recv_off"), py::arg("flag_off"), py::arg("ctrl_off"),
+          py::arg("slot_bytes"), py::arg("self_rank"), py::arg("world_size"), py::arg("peer_rank"),
+          py::arg("n_rails"), py::arg("static_send_bytes"), py::arg("static_recv_bytes"),
+          py::arg("row_bytes"), py::arg("dst_mask"), py::arg("spin_limit"),
+          py::arg("recv_row_bytes") = 0);
     m.def("pp_post_send", &roce_sm87_pp_post_send,
           "SM87 ABI-15 non-blocking send post (rings doorbell; pair with pp_wait_recv)");
     m.def("pp_wait_recv", &roce_sm87_pp_wait_recv,

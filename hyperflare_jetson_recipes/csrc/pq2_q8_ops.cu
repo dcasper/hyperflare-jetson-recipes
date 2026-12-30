@@ -4065,7 +4065,7 @@ void q4_0_mmvq_bf16_guarded(
 ) {
     const int M = (int)out.size(0);
     const int N = (int)out.size(1);
-    TORCH_CHECK(M == 1 && K % QK_Q8_0 == 0);
+    TORCH_CHECK((M == 1 || M == 2) && K % QK_Q8_0 == 0);
     const int nb32 = (int)K >> 5;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const uint4 * qsp = reinterpret_cast<const uint4 *>(qs.data_ptr());
@@ -4073,7 +4073,11 @@ void q4_0_mmvq_bf16_guarded(
     const uint8_t * vy = x_q8.data_ptr<uint8_t>();
     void * dst = out.data_ptr();
     const int * am = d_active_m.data_ptr<int>();
-    if (nb32 <= 8 || ((nb32 & 7) == 0 && (nb32 & 31) != 0)) {
+    if (M == 2) {
+        const int grid = (N + 7) >> 3;
+        mul_mat_vec_q4_0_sw_kernel<2, false, 16, 6, false><<<grid, 128, 0, stream>>>(
+            qsp, sp, vy, dst, nb32, N, 0.0f, am);
+    } else if (nb32 <= 8 || ((nb32 & 7) == 0 && (nb32 & 31) != 0)) {
         const int grid = (N + 15) >> 4;
         mul_mat_vec_q4_0_sw_kernel<1, false, 8, 8, false><<<grid, 128, 0, stream>>>(
             qsp, sp, vy, dst, nb32, N, 0.0f, am);

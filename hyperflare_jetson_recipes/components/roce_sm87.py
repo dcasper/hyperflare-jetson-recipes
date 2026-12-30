@@ -113,6 +113,7 @@ class SM87PPBridge:
         d_send_m: torch.Tensor | None = None,
         d_recv_m: torch.Tensor | None = None,
         row_bytes: int = 0,
+        recv_row_bytes: int = 0,
     ) -> None:
         """Simultaneous all-rank pipeline shift: each rank unicasts to dst_rank and receives from src_rank."""
         ext = _roce_sm87_ext()
@@ -135,7 +136,7 @@ class SM87PPBridge:
             d_recv_m if r_t is not None else None,
             self.send_off, self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
             self.rank, self.world_size, peer, self.n_rails,
-            s_bytes, r_bytes, int(row_bytes), int(dst_mask), self.spin_limit,
+            s_bytes, r_bytes, int(row_bytes), int(dst_mask), self.spin_limit, int(recv_row_bytes),
         )
 
     def post_send(

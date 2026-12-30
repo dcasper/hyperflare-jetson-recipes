@@ -91,7 +91,7 @@ RECIPE = Recipe(
         max_concurrency=1,
         max_concurrency_limit=2,
         prefill_chunk=256,
-        speculation=SpeculationParameters(draft_tokens=3, max_draft_tokens=5, token_capacity=8, mtp_only=True),
+        speculation=SpeculationParameters(draft_tokens=3, max_draft_tokens=7, token_capacity=8, mtp_only=True),
     ),
     verification_rows=0,
     benchmark_world_sizes=(2, 3),

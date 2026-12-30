@@ -670,7 +670,7 @@ class Q4Linear:
                 op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
             out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
             if M <= 16:
-                if M == 1 and d_active_m is not None:
+                if M in (1, 2) and d_active_m is not None:
                     op_q4_0_mmvq_bf16_guarded(self.qs, self.scales, q8, out, d_active_m, K)
                 else:
                     op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)
@@ -686,7 +686,7 @@ class Q4Linear:
                 q8 = torch.empty((q8_32_bytes(M, K),), dtype=torch.uint8, device=device)
                 op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
             out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
-            if M == 1 and d_active_m is not None:
+            if M in (1, 2) and d_active_m is not None:
                 op_q4_0_mmvq_bf16_guarded(self.qs, self.scales, q8, out, d_active_m, K)
             else:
                 op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)

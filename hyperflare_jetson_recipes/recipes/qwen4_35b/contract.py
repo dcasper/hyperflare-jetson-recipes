@@ -11,7 +11,7 @@ from ignition.preparation import runtime_core_pb2 as p
 from .config import PAGE_TOKENS
 
 
-def frontend():
+def frontend(*, enable_prefix_boundary: bool = True):
     return c.frontend(
         tools=p.QWEN_CODER,
         wrapping_newlines=1,
@@ -19,8 +19,8 @@ def frontend():
         assistant_marker="<|im_start|>assistant\n",
         message_end_markers=["<|im_end|>"],
         # Only snapshot system prefixes (before generation begins) so multi-rank snapshot1 never
-        # races with post-EOS peer state.
-        prefix_boundary=c.prefix_boundary(["system"]),
+        # races with post-EOS peer state. Disabled when DFlash-2 uses an un-snapshotted ring KV.
+        prefix_boundary=c.prefix_boundary(["system"]) if enable_prefix_boundary else None,
         position_dimensions=0,
     )
 
@@ -33,6 +33,7 @@ def prepare_contract(
     vocabulary: int,
     draft_lag: int | None = None,
     embedding_tables: tuple[int, ...] = (),
+    enable_prefix_boundary: bool = True,
 ):
     kinds = {s.kind for s in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds}
@@ -75,5 +76,5 @@ def prepare_contract(
         ],
         graphs=graphs,
         vision=None,
-        frontend=frontend(),
+        frontend=frontend(enable_prefix_boundary=enable_prefix_boundary),
     )

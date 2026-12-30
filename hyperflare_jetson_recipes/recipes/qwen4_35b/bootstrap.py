@@ -61,6 +61,14 @@ from hyperflare_jetson_recipes.recipes.ternary_bonsai.tokenizer_export import ma
 from .config import PAGE_TOKENS, find_main_gguf, load_config
 from .contract import prepare_contract
 from .decoder import PreparedQwen4Decoder
+from .dflash2 import (
+    PreparedQwen4DFlash2Context,
+    PreparedQwen4DFlash2Prefill,
+    PreparedQwen4DFlash2Round,
+    PreparedQwen4PeerDFlash2Round,
+    Qwen4DFlash2Config,
+    Qwen4DFlash2KVState,
+)
 from .disk_ple import DiskPLECoreData, DiskPLEState
 from .mtp import (
     PreparedQwen4MTP,
@@ -114,6 +122,15 @@ class Qwen4Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="Enable Continuous w=1 PipeSpec inter-round speculative pipeline parallelism for PP>=2",
     )
+    dflash_dir: str = param(
+        "off",
+        flag="--dflash-dir",
+        group="advanced options",
+        metavar="DIR",
+        value_type=str,
+        scope=ParameterScope.COMBINE,
+        help="Directory with DFlash-2 safetensors drafter (config.json + model.safetensors); 'off' uses native blk.40 MTP",
+    )
 
     def resolve(self, args, configuration, alias: str, context: ParameterContext) -> Qwen4Parameters:
         resolved = super().resolve(args, configuration, alias, context)
@@ -149,6 +166,9 @@ class PreparationConfig(BasePreparationConfig):
         max_w = base[-1]
         if max_w <= 4:
             return base
+        if self.speculative_fixed_width and str(self.parameters.dflash_dir).strip().lower() not in ("", "off", "none"):
+            # Fixed-width DFlash-2 with Early-Reject only needs w=1 (tail) and max_w (e.g. 8 = 4x2)!
+            return (1, max_w)
         # Sparse even widths so PP=3 verify micro-pipelining (2x2 for w=4, 3x2 for w=6) hits every multi-draft width!
         return tuple(sorted({*(w for w in (1, 2, 4, 6, 8) if w <= max_w), max_w}))
 
@@ -187,15 +207,46 @@ def prepare(
     _seed_warmup_workspaces(warm, device)
 
     cfg = load_config(snapshot)
-    mtp_enabled = bool(config.mtp and cfg.nextn_layers > 0)
+    dflash_req = str(config.parameters.dflash_dir).strip()
+    if dflash_req.lower() == "auto":
+        dflash_env = os.environ.get("QWEN4_DFLASH_DIR", "").strip()
+        dflash_req = dflash_env if dflash_env else "off"
+    dflash_enabled = bool(
+        config.mtp
+        and not config.pipespec
+        and dflash_req.lower() not in ("", "off", "none")
+    )
+    dflash_dir_path = Path(dflash_req).resolve() if dflash_enabled else None
+    mtp_enabled = bool(config.mtp and not dflash_enabled and cfg.nextn_layers > 0)
+    spec_enabled = bool(mtp_enabled or dflash_enabled)
+
+    dflash_taps: tuple[int, ...] = ()
+    if dflash_enabled:
+        if rank == 0:
+            assert dflash_dir_path is not None
+            dflash_taps = Qwen4DFlash2Config.from_dir(dflash_dir_path).tap_capture_layers
+        if group is not None:
+            obj = [dflash_taps]
+            dist.broadcast_object_list(obj, src=0, group=group)
+            dflash_taps = tuple(obj[0])
+        elif rank != 0 and dflash_dir_path is not None and (dflash_dir_path / "config.json").is_file():
+            dflash_taps = Qwen4DFlash2Config.from_dir(dflash_dir_path).tap_capture_layers
+
     mtp_quant_req = str(config.parameters.mtp_quant).lower()
     mtp_quant = ("nvfp4" if world_size == 3 else "q3") if mtp_quant_req == "auto" else mtp_quant_req
     qm_req = str(config.parameters.moe_quant).lower()
     if qm_req == "auto":
         if world_size == 2:
             quant_mode_by_layer = {i: "q2" for i in range(cfg.layers)}
+        elif dflash_enabled:
+            # PP=3 + DFlash-2 (balanced 12/14/14 split):
+            #   R0 owns 0..11 (12 Q3 + Q8 DFlash-2 + 20 MiB BF16 KV ~= 5.12 GiB),
+            #   R1 owns 12..25 (4 NVFP4 + 10 Q3 ~= 5.36 GiB),
+            #   R2 owns 26..39 (4 NVFP4 + 10 Q3 ~= 5.36 GiB). ZERO 2-bit layers!
+            nvfp4_set = {12, 13, 14, 15, 26, 27, 28, 29}
+            quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
         elif mtp_enabled:
-            # PP=3 + MTP: R0 owns 0..10 (2 NVFP4 + 9 Q3 + blk.40 Q2 ~= 5.08 GiB),
+            # PP=3 + MTP: R0 owns 0..10 (2 NVFP4 + 9 Q3 + blk.40 ~= 5.08 GiB),
             #             R1 owns 11..24 (4 NVFP4 + 10 Q3 ~= 5.57 GiB),
             #             R2 owns 25..39 (15 Q3 ~= 5.49 GiB). ZERO 2-bit trunk layers!
             nvfp4_set = {0, 1, 11, 12, 13, 14}
@@ -203,22 +254,31 @@ def prepare(
         else:
             nvfp4_set = {0, 1, 2, 3, 12, 13, 14, 15, 26, 27}
             quant_mode_by_layer = {i: ("nvfp4" if i in nvfp4_set else "q3") for i in range(cfg.layers)}
-        default_qm = "q2" if world_size == 2 else ("nvfp4x6+q3" if mtp_enabled else "nvfp4+q3")
+        default_qm = (
+            "q2"
+            if world_size == 2
+            else ("nvfp4x8+q3" if dflash_enabled else ("nvfp4x6+q3" if mtp_enabled else "nvfp4+q3"))
+        )
     else:
         default_qm = qm_req
         quant_mode_by_layer = {i: default_qm for i in range(cfg.layers)}
 
-    with phase(progress, f"Load Qwen4-35B-A3B ({default_qm}{'+mtp' if mtp_enabled else ''}) rank {rank}/{world_size} weights"), transient_ctx():
+    spec_tag = "+dflash2" if dflash_enabled else ("+mtp" if mtp_enabled else "")
+    with phase(progress, f"Load Qwen4-35B-A3B ({default_qm}{spec_tag}) rank {rank}/{world_size} weights"), transient_ctx():
         weights = Qwen4Weights.load(
             snapshot, device,
             rank=rank, world_size=world_size,
             quant_mode_by_layer=quant_mode_by_layer,
             load_mtp=mtp_enabled,
             mtp_quant_mode=mtp_quant,
+            head_on_rank0=True if spec_enabled else False,
+            dflash_dir=dflash_dir_path,
         )
         torch.cuda.synchronize(device)
     if mtp_enabled and rank == 0 and weights.mtp is None:
         raise ValueError("MTP enabled, but checkpoint has no blk.40 nextn weights")
+    if dflash_enabled and rank == 0 and weights.dflash is None:
+        raise ValueError("DFlash-2 enabled, but failed to load weights from --dflash-dir")
     torch.cuda.empty_cache()
     release_unused()
 
@@ -259,7 +319,11 @@ def prepare(
             kv_va_budget = min(total_memory, (usable_va * 3) // 4)
             row_va_budget = min(total_memory, usable_va // 4)
 
-    spec_shapes = config.speculative_shapes if mtp_enabled else ()
+    spec_shapes = (
+        tuple((b, w) for b, w in config.speculative_shapes if (not dflash_enabled) or b == 1)
+        if spec_enabled
+        else ()
+    )
     max_spec_tokens = max((b * w for b, w in spec_shapes), default=0)
     completion_tokens = config.completion_token_capacity
 
@@ -290,10 +354,14 @@ def prepare(
         spec_rng = None
         draft_generation = None
         draft_offset = None
-        if mtp_enabled and rank == 0:
+        dflash_kv_state: Qwen4DFlash2KVState | None = None
+        if spec_enabled and rank == 0:
             spec_rng = SpeculativeRngState.allocate(device, capacity=slots)
             draft_generation = torch.zeros_like(requests.generation)
             draft_offset = torch.zeros_like(requests.generation)
+        if dflash_enabled and rank == 0:
+            assert weights.dflash is not None
+            dflash_kv_state = Qwen4DFlash2KVState(weights.dflash.config, device)
 
         disk_ple: DiskPLEState | None = None
         ple_req = str(config.parameters.ple_dir).strip()
@@ -334,7 +402,12 @@ def prepare(
         q4_ws = PTQ1Workspace(
             device,
             max_tokens=max(ws_tokens * cfg.hc_count, ws_tokens),
-            max_k=max(cfg.hidden * cfg.hc_count, cfg.num_heads * cfg.head_dim, cfg.ssm_inner_size),
+            max_k=max(
+                cfg.hidden * cfg.hc_count,
+                cfg.num_heads * cfg.head_dim,
+                cfg.ssm_inner_size,
+                (len(dflash_taps) * cfg.hidden) if dflash_taps else 0,
+            ),
             max_dequant_elems=1024 * 1024,
         )
         nv_ws = NVFP4Workspace(
@@ -354,11 +427,13 @@ def prepare(
         "moe_quant": default_qm,
         "ple": disk_ple is not None,
         "mtp": mtp_enabled,
+        "dflash2": dflash_enabled,
+        "dflash_taps": list(dflash_taps),
         "mtp_quant": mtp_quant if mtp_enabled else "",
         "pipespec": pipespec_enabled,
         "spec_shapes": list(spec_shapes),
         "prefill_chunk_size": config.prefill_chunk_size,
-        "contract": f"qwen4_35b.sm87.pp{world_size}.v4",
+        "contract": f"qwen4_35b.sm87.pp{world_size}.v5",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
@@ -368,7 +443,7 @@ def prepare(
         lock_gpu_clocks=config.lock_gpu_clocks,
         device=device,
         checkpoint=identity,
-        workload_schema=f"qwen4_35b_pp{world_size}{'_mtp' if mtp_enabled else ''}",
+        workload_schema=f"qwen4_35b_pp{world_size}{'_dflash2' if dflash_enabled else ('_mtp' if mtp_enabled else '')}",
         numerical_policy="default",
         headroom_bytes=config.headroom_bytes,
         benchmark_storage=core_storage,
@@ -401,7 +476,7 @@ def prepare(
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
     decode_inputs = tuple(f for f in forward_inputs if f != "token_ids")
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-    graph_modes = (True,) if (mtp_enabled and config.mtp_only) else ((True, False) if mtp_enabled else (False,))
+    graph_modes = (True,) if (spec_enabled and config.mtp_only) else ((True, False) if spec_enabled else (False,))
 
     total_graphs = (
         len(graph_modes) * (len(prefill_sizes) + len(batch_sizes) * 4)
@@ -414,16 +489,22 @@ def prepare(
             signatures[name] = GraphSignature(kind, rows, tokens_count, tuple(fields), speculation_enabled=enabled)
             stage.update(advance=1)
 
+        dflash_ctx = (
+            PreparedQwen4DFlash2Context(weights.dflash, dflash_kv_state, q4_ws=q4_ws, device=device)
+            if (dflash_enabled and rank == 0 and weights.dflash is not None and dflash_kv_state is not None)
+            else None
+        )
         for enabled in graph_modes:
-            suffix = "-no-mtp" if (mtp_enabled and not enabled) else ""
-            mode_prefill_inputs = tuple(f for f in forward_inputs if enabled or f != "draft_page_tables")
-            mode_decode_inputs = tuple(f for f in decode_inputs if enabled or f != "draft_page_tables")
+            suffix = "-no-mtp" if (spec_enabled and not enabled) else ""
+            mode_prefill_inputs = tuple(f for f in forward_inputs if (enabled and mtp_enabled) or f != "draft_page_tables")
+            mode_decode_inputs = tuple(f for f in decode_inputs if (enabled and mtp_enabled) or f != "draft_page_tables")
 
             for capacity in prefill_sizes:
                 decoder = PreparedQwen4Decoder(
                     weights, pool, bridge, tokens=capacity, rows=1, max_pages=blocks,
                     mode="prefill", q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device,
                     disk_ple=disk_ple, sequence=sequence, logits_dtype=torch.bfloat16,
+                    dflash_taps=dflash_taps if (enabled and dflash_enabled) else (),
                 )
                 batch = PreparedBatch(inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool)
                 if rank == 0:
@@ -432,7 +513,10 @@ def prepare(
                         vocabulary=cfg.vocab_size, device=device, session=session,
                         logits_dtype=torch.bfloat16, sampling_cls=_JetsonPreparedSampling,
                     )
-                    if enabled:
+                    if enabled and dflash_enabled:
+                        assert dflash_ctx is not None
+                        gen = PreparedQwen4DFlash2Prefill(gen, dflash_ctx, inputs, requests, pool)
+                    elif enabled and mtp_enabled:
                         absorb = PreparedQwen4MTP(
                             weights, pool, tokens=capacity, rows=1, max_pages=blocks,
                             q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device, cache_only=True,
@@ -484,12 +568,32 @@ def prepare(
                         capacity=capacity, admission_buffers=admission, mtp=(enabled and rank == 0),
                     )
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
-                    draft_field = ("draft_page_tables",) if enabled else ()
+                    draft_field = ("draft_page_tables",) if (enabled and mtp_enabled) else ()
                     add(f"{mode}{capacity}{suffix}", maint, mode, capacity, 1, (*fields, "page_tables", *draft_field, *commands.buffers()), enabled=enabled)
 
-        if mtp_enabled:
+        if spec_enabled:
             for b, w in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
-                if pipespec_enabled and b == 1 and w == 1:
+                if dflash_enabled:
+                    if rank == 0:
+                        assert weights.dflash is not None and dflash_kv_state is not None
+                        assert spec_rng is not None and draft_generation is not None and draft_offset is not None
+                        op = PreparedQwen4DFlash2Round(
+                            weights, weights.dflash, dflash_kv_state,
+                            pool, requests, inputs, completion, frame, sequence, bridge,
+                            batch=b, width=w, max_pages=blocks,
+                            q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                            device=device,
+                            rng=spec_rng, draft_generation=draft_generation, draft_offset=draft_offset,
+                            disk_ple=disk_ple, session=session,
+                        )
+                    else:
+                        op = PreparedQwen4PeerDFlash2Round(
+                            weights, dflash_taps, pool, requests, inputs, bridge,
+                            batch=b, width=w, max_pages=blocks,
+                            q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws,
+                            device=device, disk_ple=disk_ple, sequence=sequence,
+                        )
+                elif pipespec_enabled and b == 1 and w == 1:
                     assert pipe_state is not None
                     if rank == 0:
                         assert spec_rng is not None and draft_generation is not None and draft_offset is not None
@@ -589,6 +693,7 @@ def prepare(
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
     if group is not None:
         dist.barrier(group=group)
     release_unused()
@@ -631,12 +736,13 @@ def prepare(
             buffers,
             pool,
             vocabulary=cfg.vocab_size,
-            draft_lag=1 if mtp_enabled else None,
+            draft_lag=1 if mtp_enabled else (0 if dflash_enabled else None),
             embedding_tables=() if disk_ple is None else disk_ple.table_indices,
+            enable_prefix_boundary=not dflash_enabled,
         ),
     )
 
-    if mtp_enabled:
+    if spec_enabled:
         server_config.update(
             speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
@@ -680,8 +786,9 @@ def prepare(
         roce_runtime._counters,
         *([] if disk_ple is None else [disk_ple.staged_weights]),
         *([] if pipe_state is None else pipe_state.scratch_tensors()),
+        *([] if dflash_kv_state is None else dflash_kv_state.scratch_tensors()),
     ]
-    rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp")
+    rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash")
 
     return PreparedModel(
         rebuild_weights=declare_weights(weights, components=rebuild_components, layers=("layers",)),
@@ -703,6 +810,7 @@ def prepare(
             *([] if spec_rng is None else [spec_rng, draft_generation, draft_offset]),
             *([] if disk_ple is None else [disk_ple]),
             *([] if pipe_state is None else [pipe_state]),
+            *([] if dflash_kv_state is None else [dflash_kv_state]),
             forwards, compiled, stream, graph_pool, session,
         ),
     )

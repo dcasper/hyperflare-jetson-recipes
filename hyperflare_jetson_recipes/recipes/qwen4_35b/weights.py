@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 import os
+from typing import TYPE_CHECKING
 from pathlib import Path
 import struct
 import torch
@@ -26,6 +27,9 @@ from hyperflare_jetson_recipes.recipes.inkling2_mini.weights import (
     _pack_q4_chunked,
     _pack_q4_gpu,
 )
+
+if TYPE_CHECKING:
+    from .dflash2 import Qwen4DFlash2Weights
 
 from .config import (
     Qwen4Config,
@@ -388,7 +392,7 @@ class Qwen4LayerWeights:
 
 
 @weight_container((
-    "embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "layers",
+    "embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "layers",
 ))
 @dataclass
 class Qwen4Weights:
@@ -403,6 +407,7 @@ class Qwen4Weights:
     mtp: Qwen4MTPWeights | None
     layers: tuple[Qwen4LayerWeights, ...]
     head_on_rank0: bool = False
+    dflash: Qwen4DFlash2Weights | None = None
 
     @property
     def allocated_bytes(self) -> int:
@@ -420,7 +425,7 @@ class Qwen4Weights:
             return 0
         return sum(
             _sz(getattr(self, f))
-            for f in ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "layers")
+            for f in ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "layers")
         )
 
     @classmethod
@@ -434,11 +439,16 @@ class Qwen4Weights:
         quant_mode_by_layer: dict[int, str],
         load_mtp: bool = False,
         mtp_quant_mode: str = "q2",
+        head_on_rank0: bool | None = None,
+        dflash_dir: Path | None = None,
     ) -> Qwen4Weights:
         cfg = load_config(snapshot)
         owned = owned_layers(rank, world_size, cfg.layers, mtp=load_mtp)
         last_rank = world_size - 1
-        head_on_rank0 = bool(load_mtp)
+        if head_on_rank0 is None:
+            head_on_rank0 = bool(load_mtp or dflash_dir is not None)
+        else:
+            head_on_rank0 = bool(head_on_rank0)
         head_rank = 0 if head_on_rank0 else last_rank
         H = cfg.hidden
 
@@ -627,6 +637,12 @@ class Qwen4Weights:
                 )
                 torch.cuda.empty_cache()
 
+        dflash = None
+        if dflash_dir is not None and rank == 0:
+            from .dflash2 import load_qwen4_dflash2_weights
+            dflash = load_qwen4_dflash2_weights(dflash_dir, device)
+            torch.cuda.empty_cache()
+
         return cls(
             config=cfg,
             rank=rank,
@@ -639,4 +655,5 @@ class Qwen4Weights:
             mtp=mtp,
             layers=tuple(layers),
             head_on_rank0=head_on_rank0,
+            dflash=dflash,
         )
