@@ -302,3 +302,73 @@ def qwen4_bf16_linear_small_m(
     x: torch.Tensor, w: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _nvfp4_ext().qwen4_bf16_linear_small_m(x.contiguous(), w.contiguous(), d_active_m)
+
+
+def qwen4_q4_0_shortlist_logits_f32(
+    qs: torch.Tensor,
+    scales: torch.Tensor,
+    x: torch.Tensor,
+    cand_ids: torch.Tensor,
+    vocab_size: int,
+    *,
+    d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_q4_0_shortlist_logits_f32(
+        qs, scales, x.contiguous(), cand_ids.contiguous(), int(vocab_size), d_active_m,
+    )
+
+
+def qwen4_gdn_spec_chunk_conv_cuda(
+    qkv: torch.Tensor,
+    conv_w: torch.Tensor,
+    conv_state_in: torch.Tensor,
+    conv_state_out: torch.Tensor | None,
+    out: torch.Tensor,
+    rec_x: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    state_indices_in: torch.Tensor,
+    layer_slot: int,
+    step_offset: int,
+) -> None:
+    _nvfp4_ext().qwen4_gdn_spec_chunk_conv_cuda(
+        qkv, conv_w, conv_state_in, conv_state_out, out, rec_x,
+        cu_seqlens_q, state_indices_in, int(layer_slot), int(step_offset),
+    )
+
+
+def qwen4_gdn_spec_chunk_recurrent_cuda(
+    conv_qkv: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_a: torch.Tensor,
+    ssm_state_in: torch.Tensor,
+    ssm_state_out: torch.Tensor | None,
+    out: torch.Tensor,
+    rec_k: torch.Tensor,
+    rec_delta: torch.Tensor,
+    rec_decay: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    state_indices_in: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    q_scale: float,
+    eps: float,
+    layer_slot: int,
+    step_offset: int,
+) -> None:
+    _nvfp4_ext().qwen4_gdn_spec_chunk_recurrent_cuda(
+        conv_qkv, alpha, beta, dt_bias, ssm_a, ssm_state_in, ssm_state_out,
+        out, rec_k, rec_delta, rec_decay, cu_seqlens_q, state_indices_in,
+        int(num_k_heads), int(num_v_heads), float(q_scale), float(eps),
+        int(layer_slot), int(step_offset),
+    )
+
+
+def qwen4_vocab_top63_i32(
+    logits: torch.Tensor,
+    scratch_vals: torch.Tensor,
+    scratch_ids: torch.Tensor,
+    out_ids: torch.Tensor,
+) -> None:
+    _nvfp4_ext().qwen4_vocab_top63_i32(logits.contiguous(), scratch_vals, scratch_ids, out_ids)

@@ -24,6 +24,8 @@ from hyperflare_jetson_recipes.components.nvfp4_moe import (
     NVFP4Workspace,
     qwen4_bf16_linear_small_m,
     qwen4_gdn_norm_sigmoid_bf16,
+    qwen4_gdn_spec_chunk_conv_cuda,
+    qwen4_gdn_spec_chunk_recurrent_cuda,
     qwen4_hc_combine_bf16,
     qwen4_hc_norm_bf16,
     qwen4_hc_pack_fp8,
@@ -422,6 +424,9 @@ class PreparedQwen4Decoder:
         spec_records: GDNSpecRecords | None = None,
         conv_state_override: torch.Tensor | None = None,
         ssm_state_override: torch.Tensor | None = None,
+        spec_step_offset: int = 0,
+        spec_is_first_chunk: bool = True,
+        spec_is_last_chunk: bool = True,
         tap_out: list[torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
         cfg = self.config
@@ -449,25 +454,55 @@ class PreparedQwen4Decoder:
             beta = ba[:, :nv].contiguous()
             alpha = ba[:, nv:].contiguous()
 
-            conv_state = conv_state_override if conv_state_override is not None else self.pool.region(f"layer{lw.index}.convolution")
-            ssm_state = ssm_state_override if ssm_state_override is not None else self.pool.region(f"layer{lw.index}.recurrent")
-
-            raw_out = gdn_forward(
-                qkv_mixed, z, alpha, beta,
-                lw.ssm_conv1d, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm,
-                conv_state, ssm_state,
-                cu_q_i32, state_rows_i32,
-                conv_out_buf, gdn_out_buf,
-                num_k_heads=cfg.ssm_num_k_heads,
-                num_v_heads=nv,
-                head_k_dim=cfg.ssm_head_dim,
-                head_v_dim=cfg.ssm_head_dim,
-                eps=cfg.rms_norm_eps,
-                permute_grouped=False,
-                spec_records=spec_records,
-                layer_index=lw.index,
-                return_raw_gdn_out=True,
-            )
+            if (
+                spec_records is not None
+                and conv_state_override is not None
+                and ssm_state_override is not None
+                and (conv_ch & 1) == 0
+                and cfg.ssm_head_dim == 128
+            ):
+                # Zero-copy Split-Verify GDN chunk: reads live pool on chunk 0 (no index_select clone!),
+                # writes spec_records directly at spec_step_offset (no sub_rec copy!), and carries updated
+                # state directly in registers to conv_state_override/ssm_state_override (no mid-round commit!).
+                c_in = self.pool.region(f"layer{lw.index}.convolution") if spec_is_first_chunk else conv_state_override
+                s_in = self.pool.region(f"layer{lw.index}.recurrent") if spec_is_first_chunk else ssm_state_override
+                slot = spec_records.layer_to_slot[lw.index]
+                qwen4_gdn_spec_chunk_conv_cuda(
+                    qkv_mixed, lw.ssm_conv1d,
+                    c_in, None if spec_is_last_chunk else conv_state_override,
+                    conv_out_buf, spec_records.conv_x,
+                    cu_q_i32, state_rows_i32,
+                    slot, spec_step_offset,
+                )
+                qwen4_gdn_spec_chunk_recurrent_cuda(
+                    conv_out_buf, alpha, beta, lw.ssm_dt_bias, lw.ssm_a,
+                    s_in, None if spec_is_last_chunk else ssm_state_override,
+                    gdn_out_buf, spec_records.k_norm, spec_records.delta, spec_records.decay,
+                    cu_q_i32, state_rows_i32,
+                    cfg.ssm_num_k_heads, nv,
+                    1.0 / math.sqrt(cfg.ssm_head_dim), float(cfg.rms_norm_eps),
+                    slot, spec_step_offset,
+                )
+                raw_out = gdn_out_buf
+            else:
+                conv_state = conv_state_override if conv_state_override is not None else self.pool.region(f"layer{lw.index}.convolution")
+                ssm_state = ssm_state_override if ssm_state_override is not None else self.pool.region(f"layer{lw.index}.recurrent")
+                raw_out = gdn_forward(
+                    qkv_mixed, z, alpha, beta,
+                    lw.ssm_conv1d, lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm,
+                    conv_state, ssm_state,
+                    cu_q_i32, state_rows_i32,
+                    conv_out_buf, gdn_out_buf,
+                    num_k_heads=cfg.ssm_num_k_heads,
+                    num_v_heads=nv,
+                    head_k_dim=cfg.ssm_head_dim,
+                    head_v_dim=cfg.ssm_head_dim,
+                    eps=cfg.rms_norm_eps,
+                    permute_grouped=False,
+                    spec_records=spec_records,
+                    layer_index=lw.index,
+                    return_raw_gdn_out=True,
+                )
             gated = qwen4_gdn_norm_sigmoid_bf16(raw_out, z, lw.ssm_norm, cfg.rms_norm_eps, d_active_m=d_active_m)
             attn_out = pl.ssm_out(gated, d_active_m=d_active_m)
         else:
@@ -528,6 +563,7 @@ class PreparedQwen4Decoder:
         defer_ple_commit: bool = False,
         return_aux_taps: bool = False,
         verify_chunk_fn=None,
+        verify_produces_logits: bool = True,
         early_reject_peer: bool = False,
         tap_chunk_fn=None,
     ):
@@ -637,11 +673,9 @@ class PreparedQwen4Decoder:
             zero_row_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
             if spec_records is not None and gdn_layer_ids:
                 for lid in gdn_layer_ids:
-                    c_st = self.pool.region(f"layer{lid}.convolution")
-                    s_st = self.pool.region(f"layer{lid}.recurrent")
                     verify_gdn_tmp[lid] = (
-                        c_st.index_select(0, state_rows_i64).contiguous(),
-                        s_st.index_select(0, state_rows_i64).contiguous(),
+                        torch.empty((1, 3, cfg.gdn_conv_channels), dtype=torch.bfloat16, device=self.device),
+                        torch.empty((1, cfg.ssm_num_v_heads, cfg.ssm_head_dim, cfg.ssm_head_dim), dtype=torch.bfloat16, device=self.device),
                     )
 
             in_buf: torch.Tensor | None = None
@@ -693,14 +727,6 @@ class PreparedQwen4Decoder:
                     sin_c = None if sin is None else sin[s0:e0].contiguous()
                     if self.flashinfer_attn is not None:
                         self.flashinfer_attn.plan_device(m.page_table, cseq_c, cu_q_c)
-                    sub_rec = (
-                        GDNSpecRecords.allocate(
-                            gdn_layer_ids, 1, M_c, cfg.gdn_conv_channels,
-                            cfg.ssm_num_k_heads, cfg.ssm_num_v_heads, cfg.ssm_head_dim, self.device,
-                        )
-                        if (spec_records is not None and gdn_layer_ids)
-                        else None
-                    )
                     local_tap_buf: list[torch.Tensor | None] | None = (
                         [None] * len(self.local_taps) if self.local_taps else None
                     )
@@ -726,32 +752,22 @@ class PreparedQwen4Decoder:
                                     ple_padded_parts.append(padded_c[cfg.ple_hist_len :])
                                 ple_hist_cur = padded_c[M_c : M_c + cfg.ple_hist_len].contiguous()
                         c_ov, s_ov = verify_gdn_tmp.get(pl.w.index, (None, None))
+                        use_live_row = (ci_run == 0) or (c_ov is None)
                         cur_res = self._run_layer(
                             pl, cur_res,
                             m=m, cu_q_i32=cu_q_c,
-                            state_rows_i32=(zero_row_i32 if c_ov is not None else state_rows_i32),
+                            state_rows_i32=(state_rows_i32 if use_live_row else zero_row_i32),
                             kv_cache_u8=kv_cache_u8, cos=cos_c, sin=sin_c,
                             slots=slots_c, cache_seqlens=cseq_c,
                             d_active_m=lc_c, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
-                            spec_records=sub_rec,
+                            spec_records=spec_records,
                             conv_state_override=c_ov,
                             ssm_state_override=s_ov,
+                            spec_step_offset=s0,
+                            spec_is_first_chunk=(ci_run == 0),
+                            spec_is_last_chunk=(ci_run == n_chunks - 1),
                             tap_out=local_tap_buf,
                         )
-                        if sub_rec is not None and spec_records is not None and pl.kind == "linear_attention":
-                            slot = spec_records.layer_to_slot[pl.w.index]
-                            sub_slot = sub_rec.layer_to_slot[pl.w.index]
-                            spec_records.conv_x[slot, 0, s0:e0].copy_(sub_rec.conv_x[sub_slot, 0])
-                            spec_records.k_norm[slot, 0, s0:e0].copy_(sub_rec.k_norm[sub_slot, 0])
-                            spec_records.delta[slot, 0, s0:e0].copy_(sub_rec.delta[sub_slot, 0])
-                            spec_records.decay[slot, 0, s0:e0].copy_(sub_rec.decay[sub_slot, 0])
-                            if ci_run < n_chunks - 1 and c_ov is not None and s_ov is not None:
-                                op_gdn_commit_conv_cuda(c_ov, sub_rec.conv_x[sub_slot], zero_row_i32, lc_c)
-                                op_gdn_commit_recurrent_cuda(
-                                    s_ov, sub_rec.k_norm[sub_slot], sub_rec.delta[sub_slot], sub_rec.decay[sub_slot],
-                                    zero_row_i32, lc_c, cfg.ssm_num_k_heads, cfg.ssm_num_v_heads,
-                                )
-                    del sub_rec
                     send_pkt = self._pack_hop_pkt(
                         cur_res, None if self.rank == 0 else in_taps_buf, local_tap_buf,
                         d_active_m=lc_c,
@@ -857,7 +873,7 @@ class PreparedQwen4Decoder:
             )
             finished_taps.clear()
             sampled_h = final_h[m.sample_indices].contiguous()
-            logits = None if (verify_chunk_fn is not None) else self.project_logits(sampled_h)
+            logits = None if (verify_chunk_fn is not None and verify_produces_logits) else self.project_logits(sampled_h)
             if return_aux_taps:
                 if defer_ple_commit:
                     return sampled_h, logits, aux_taps, ple_deferred

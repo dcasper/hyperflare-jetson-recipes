@@ -919,7 +919,7 @@ class PreparedQwen4DFlash2Round:
             zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
             params0 = req.parameters[safe][0]
             can_fast_er = (
-                (params0[0] <= 0.0)
+                (params0[0] <= 1e-3)
                 & (params0[3] == 1.0)
                 & (params0[4] == 0.0)
                 & (params0[5] == 0.0)
