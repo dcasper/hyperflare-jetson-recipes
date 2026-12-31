@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import torch
 
 from ignition.components.state import StateLayout, StateStorage
@@ -49,7 +50,15 @@ def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp:
     for idx in rank_gdn_layers(config, rank, world_size, mtp=mtp):
         regions.extend((
             (f"layer{idx}.convolution", (config.ssm_conv_kernel - 1, conv_ch), torch.bfloat16),
-            (f"layer{idx}.recurrent", (config.ssm_num_v_heads, config.ssm_head_dim, config.ssm_head_dim), torch.bfloat16),
+            (
+                f"layer{idx}.recurrent",
+                (config.ssm_num_v_heads, config.ssm_head_dim + 8, config.ssm_head_dim)
+                if (os.environ.get("QWEN4_GDN_STATE_INT8", "0") == "1" and config.ssm_head_dim == 128)
+                else (config.ssm_num_v_heads, config.ssm_head_dim, config.ssm_head_dim),
+                torch.int8
+                if (os.environ.get("QWEN4_GDN_STATE_INT8", "0") == "1" and config.ssm_head_dim == 128)
+                else torch.bfloat16,
+            ),
         ))
     for name, shape in page_specs(config, rank=rank, world_size=world_size, mtp=mtp):
         if name.startswith("draft"):

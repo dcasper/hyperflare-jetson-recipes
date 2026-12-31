@@ -34,6 +34,7 @@ from hyperflare_jetson_recipes.components.nvfp4_moe import (
     qwen4_hc_silu_split_bf16,
     qwen4_q4_0_shortlist_logits_f32,
     qwen4_router_topk8_f32,
+    qwen4_shortlist_early_reject_i32,
     qwen4_vocab_top63_i32,
     qwen4_sh_gate_add_bf16,
     qwen4_swiglu_bf16,
@@ -51,6 +52,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
 )
 from hyperflare_jetson_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
+    TARGET_RNG_DOMAIN,
     PreparedSpeculativeCommit,
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
@@ -669,19 +671,18 @@ class PreparedQwen4MTPRound:
         if self.use_shortlist_er:
             assert shortlist_ids is not None and self.target_decoder.lm_head is not None
             n_chunks = w // 2
-            one_i32 = torch.ones((1,), dtype=torch.int32, device=device)
             two_i32 = torch.full((1,), 2, dtype=torch.int32, device=device)
             zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
-            params0 = req.parameters[safe][0]
-            neutral_pen = (
-                (params0[3] == 1.0)
-                & (params0[4] == 0.0)
-                & (params0[5] == 0.0)
-                & (req.grammar_enabled[safe][0] == 0)
-            )
-            is_greedy = neutral_pen & (params0[0] <= 1e-3)
-            top_k_val = req.top_k[safe][0].to(torch.int64)
-            has_topk = neutral_pen & (params0[0] > 0.0) & (top_k_val > 0) & (top_k_val < 64)
+            params0 = req.parameters[safe][0].contiguous()
+            top_k_i32 = req.top_k[safe][:1].to(torch.int32).contiguous()
+            gram_i32 = req.grammar_enabled[safe][:1].to(torch.int32).contiguous()
+            ver_seed = (req.seed.view(torch.int64)[safe] ^ TARGET_RNG_DOMAIN)[:1].contiguous()
+            ver_off = torch.where(
+                self.rng.generation[safe] == req.generation[safe], self.rng.target_offset[safe], 0
+            )[:1].contiguous()
+            p_draft_all = probabilities[0].gather(
+                1, drafts[0].clamp(0, cfg.vocab_size - 1).unsqueeze(1)
+            ).squeeze(1).contiguous()
             lm_qs = self.target_decoder.lm_head.qs
             lm_sc = self.target_decoder.lm_head.scales
 
@@ -691,15 +692,17 @@ class PreparedQwen4MTPRound:
                 chunk_live = (alive_i32 > 0) & (t_lengths[:1] > (2 * ci))
                 m_guard = torch.where(chunk_live, two_i32, zero_i32)
                 chunk_h = self.target_decoder._hc_head_mix(chunk_hc, d_active_m=m_guard)
+                c_ids = shortlist_ids[2 * ci : 2 * ci + 2]
                 sl_logits = qwen4_q4_0_shortlist_logits_f32(
-                    lm_qs, lm_sc, chunk_h, shortlist_ids[2 * ci : 2 * ci + 2], cfg.vocab_size, d_active_m=m_guard,
+                    lm_qs, lm_sc, chunk_h, c_ids, cfg.vocab_size, d_active_m=m_guard,
                 )
-                n_better = (sl_logits[:, 1:] > (sl_logits[:, :1] + 0.35)).sum(dim=1)
-                rej0 = valid_draft[0, 2 * ci] & ((is_greedy & (n_better[0] >= 1)) | (has_topk & (n_better[0] >= top_k_val)))
-                rej1 = valid_draft[0, 2 * ci + 1] & ((is_greedy & (n_better[1] >= 1)) | (has_topk & (n_better[1] >= top_k_val)))
-                has_more = (t_lengths[0] > (2 * ci + 2))
-                still_alive = (alive_i32[0] > 0) & (~rej0) & (~rej1) & has_more
-                return torch.where(still_alive, one_i32, zero_i32)
+                return qwen4_shortlist_early_reject_i32(
+                    sl_logits, c_ids,
+                    p_draft_all[2 * ci : 2 * ci + 2],
+                    valid_draft[0, 2 * ci : 2 * ci + 2],
+                    ver_seed, ver_off, params0, top_k_i32, gram_i32, t_lengths[:1],
+                    alive_i32, ci, 0.75,
+                )
 
             sample_hidden, logits, all_hc, ple_deferred = self.target_decoder(
                 target_meta,

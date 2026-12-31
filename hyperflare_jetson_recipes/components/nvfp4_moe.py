@@ -372,3 +372,107 @@ def qwen4_vocab_top63_i32(
     out_ids: torch.Tensor,
 ) -> None:
     _nvfp4_ext().qwen4_vocab_top63_i32(logits.contiguous(), scratch_vals, scratch_ids, out_ids)
+
+
+def qwen4_shortlist_early_reject_i32(
+    sl_logits: torch.Tensor,
+    cand_ids: torch.Tensor,
+    p_draft: torch.Tensor,
+    valid_draft: torch.Tensor,
+    seed_bits: torch.Tensor,
+    rng_offset: torch.Tensor,
+    params: torch.Tensor,
+    top_k: torch.Tensor,
+    grammar_en: torch.Tensor,
+    t_len: torch.Tensor,
+    alive_in: torch.Tensor,
+    ci: int,
+    margin: float = 0.40,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_shortlist_early_reject_i32(
+        sl_logits.contiguous(),
+        cand_ids.contiguous(),
+        p_draft.contiguous(),
+        valid_draft.contiguous(),
+        seed_bits.contiguous(),
+        rng_offset.contiguous(),
+        params.contiguous(),
+        top_k.contiguous(),
+        grammar_en.contiguous(),
+        t_len.contiguous(),
+        alive_in.contiguous(),
+        int(ci),
+        float(margin),
+    )
+
+
+def qwen4_gdn_spec_chunk_recurrent_i8_cuda(
+    conv_qkv: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_a: torch.Tensor,
+    ssm_state_in: torch.Tensor,
+    ssm_state_out: torch.Tensor | None,
+    out: torch.Tensor,
+    rec_k: torch.Tensor,
+    rec_delta: torch.Tensor,
+    rec_decay: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    state_indices_in: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    q_scale: float,
+    eps: float,
+    layer_slot: int,
+    step_offset: int,
+) -> None:
+    _nvfp4_ext().qwen4_gdn_spec_chunk_recurrent_i8_cuda(
+        conv_qkv, alpha, beta, dt_bias, ssm_a, ssm_state_in, ssm_state_out,
+        out, rec_k, rec_delta, rec_decay, cu_seqlens_q, state_indices_in,
+        int(num_k_heads), int(num_v_heads), float(q_scale), float(eps),
+        int(layer_slot), int(step_offset),
+    )
+
+
+def qwen4_gdn_recurrent_i8_cuda(
+    conv_qkv: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_a: torch.Tensor,
+    ssm_state: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    q_scale: float,
+    eps: float,
+) -> None:
+    _nvfp4_ext().qwen4_gdn_recurrent_i8_cuda(
+        conv_qkv, alpha, beta, dt_bias, ssm_a, ssm_state, out,
+        cu_seqlens_q, state_indices, int(num_k_heads), int(num_v_heads),
+        float(q_scale), float(eps),
+    )
+
+
+def qwen4_gdn_commit_recurrent_all_i8_cuda(
+    backing: torch.Tensor,
+    rec_k: torch.Tensor,
+    rec_delta: torch.Tensor,
+    rec_decay: torch.Tensor,
+    state_indices: torch.Tensor,
+    counts: torch.Tensor,
+    rec_base_off: int,
+    rec_layer_stride: int,
+    row_bytes: int,
+    num_layers: int,
+    num_k_heads: int,
+    num_v_heads: int,
+) -> None:
+    _nvfp4_ext().qwen4_gdn_commit_recurrent_all_i8_cuda(
+        backing, rec_k, rec_delta, rec_decay, state_indices, counts,
+        int(rec_base_off), int(rec_layer_stride), int(row_bytes),
+        int(num_layers), int(num_k_heads), int(num_v_heads),
+    )

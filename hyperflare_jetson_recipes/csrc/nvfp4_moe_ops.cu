@@ -21,6 +21,7 @@
 //      - Packed 6 bytes per 16 weights (3 x uint16_t = 48 bits), optimal least-squares alpha!
 
 #include <torch/extension.h>
+#include <curand_kernel.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -3852,6 +3853,682 @@ void qwen4_vocab_top63_i32(
     );
 }
 
+
+__global__ void qwen4_shortlist_early_reject_kernel(
+    const float * __restrict__ sl_logits,    // [2, K_cand]
+    const int32_t * __restrict__ cand_ids,   // [2, K_cand]
+    const float * __restrict__ p_draft,      // [2]
+    const bool * __restrict__ valid_draft,   // [2]
+    const int64_t * __restrict__ seed_bits,  // [1]
+    const int64_t * __restrict__ rng_offset, // [1]
+    const float * __restrict__ params,       // [6]: temp, top_p, min_p, rep, pres, freq
+    const int32_t * __restrict__ top_k_p,    // [1]
+    const int32_t * __restrict__ grammar_p,  // [1]
+    const int32_t * __restrict__ t_len_p,    // [1]
+    const int32_t * __restrict__ alive_in,   // [1]
+    int32_t * __restrict__ alive_out,        // [1]
+    int K_cand, int ci, float margin
+) {
+    if (threadIdx.x != 0) return;
+
+    if (*alive_in <= 0 || *t_len_p <= 2 * ci + 2) {
+        *alive_out = 0;
+        return;
+    }
+
+    const float temp  = params[0];
+    const float top_p = params[1];
+    const float min_p = params[2];
+    const float rep   = params[3];
+    const float pres  = params[4];
+    const float freq  = params[5];
+    const int32_t top_k = *top_k_p;
+    const int32_t gram  = *grammar_p;
+
+    const bool neutral_pen = (rep == 1.0f) && (pres == 0.0f) && (freq == 0.0f) && (gram == 0);
+    if (!neutral_pen) {
+        *alive_out = 1;
+        return;
+    }
+
+    const bool is_greedy = (temp <= 1e-3f);
+    const bool can_stoch = (!is_greedy) && (temp > 0.0f) && (top_p > 0.0f) && (min_p == 0.0f);
+
+    float u_pair[2] = {0.0f, 0.0f};
+    if (can_stoch) {
+        curandStatePhilox4_32_10_t st;
+        curand_init(
+            static_cast<unsigned long long>(seed_bits[0]),
+            0ULL,
+            static_cast<unsigned long long>(rng_offset[0]),
+            &st
+        );
+        for (int p = 0; p < 2 * ci; ++p) {
+            (void)curand_uniform(&st);
+        }
+        u_pair[0] = curand_uniform(&st);
+        u_pair[1] = curand_uniform(&st);
+    }
+
+    const int K = (K_cand > 64) ? 64 : K_cand;
+    float w_buf[64];
+    bool rejected = false;
+
+    for (int t = 0; t < 2 && !rejected; ++t) {
+        if (!valid_draft[t]) continue;
+        const float * row_l = sl_logits + t * K_cand;
+        const int32_t * row_id = cand_ids + t * K_cand;
+        const int32_t d_id = row_id[0];
+        const float L_d = row_l[0];
+
+        int n_better = 0;
+        int n_w = 0;
+        w_buf[n_w++] = 1.0f; // draft token itself: exp((L_true[d] - L_true[d])/T) == 1.0
+
+        const float inv_t = can_stoch ? (1.0f / temp) : 0.0f;
+        for (int j = 1; j < K; ++j) {
+            const int32_t vid = row_id[j];
+            if (vid < 0 || vid == d_id) continue;
+            // Deduplicate against earlier shortlist rivals (rare, safe O(K) only when needed)
+            bool dup = false;
+            for (int q = 1; q < j; ++q) {
+                if (row_id[q] == vid) { dup = true; break; }
+            }
+            if (dup) continue;
+            const float lj = row_l[j];
+            if (lj > L_d + margin) {
+                n_better += 1;
+            }
+            if (can_stoch) {
+                float diff = (lj - L_d - margin) * inv_t;
+                if (diff > 60.0f) diff = 60.0f;
+                if (diff < -60.0f) diff = -60.0f;
+                w_buf[n_w++] = __expf(diff);
+            }
+        }
+
+        // Rule A: Greedy or exact Top-K exclusion
+        if (is_greedy && n_better >= 1) {
+            rejected = true;
+            break;
+        }
+        if (top_k > 0 && top_k < K && n_better >= top_k) {
+            rejected = true;
+            break;
+        }
+
+        // Rule B: Exact stochastic rejection u_t * p_draft > q_upper
+        if (can_stoch) {
+            const float pd = p_draft[t];
+            if (pd > 0.0f) {
+                int k_eff = (top_k > 0 && top_k < n_w) ? top_k : n_w;
+                float inv_q_lo = 0.0f;
+                if (k_eff >= n_w) {
+                    for (int j = 0; j < n_w; ++j) inv_q_lo += w_buf[j];
+                } else {
+                    // Sum top k_eff values of w_buf (guaranteed <= Z_true_topk / exp(L_true[d]/T))
+                    for (int pick = 0; pick < k_eff; ++pick) {
+                        int best = pick;
+                        float bv = w_buf[pick];
+                        for (int j = pick + 1; j < n_w; ++j) {
+                            if (w_buf[j] > bv) { bv = w_buf[j]; best = j; }
+                        }
+                        if (best != pick) {
+                            w_buf[best] = w_buf[pick];
+                            w_buf[pick] = bv;
+                        }
+                        inv_q_lo += bv;
+                    }
+                }
+                const float denom = top_p * inv_q_lo;
+                const float q_upper = (denom > 1.0f) ? (1.0f / denom) : 1.0f;
+                if (q_upper < pd && (u_pair[t] * pd > q_upper + 1e-4f)) {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    *alive_out = rejected ? 0 : 1;
+}
+
+torch::Tensor qwen4_shortlist_early_reject_i32(
+    torch::Tensor sl_logits,
+    torch::Tensor cand_ids,
+    torch::Tensor p_draft,
+    torch::Tensor valid_draft,
+    torch::Tensor seed_bits,
+    torch::Tensor rng_offset,
+    torch::Tensor params,
+    torch::Tensor top_k,
+    torch::Tensor grammar_en,
+    torch::Tensor t_len,
+    torch::Tensor alive_in,
+    int64_t ci,
+    double margin
+) {
+    auto alive_out = torch::empty({1}, alive_in.options().dtype(torch::kInt32));
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    qwen4_shortlist_early_reject_kernel<<<1, 32, 0, stream>>>(
+        sl_logits.data_ptr<float>(),
+        cand_ids.data_ptr<int32_t>(),
+        p_draft.data_ptr<float>(),
+        valid_draft.data_ptr<bool>(),
+        seed_bits.data_ptr<int64_t>(),
+        rng_offset.data_ptr<int64_t>(),
+        params.data_ptr<float>(),
+        top_k.data_ptr<int32_t>(),
+        grammar_en.data_ptr<int32_t>(),
+        t_len.data_ptr<int32_t>(),
+        alive_in.data_ptr<int32_t>(),
+        alive_out.data_ptr<int32_t>(),
+        (int)sl_logits.size(1),
+        (int)ci,
+        (float)margin
+    );
+    return alive_out;
+}
+
+
+// ============================================================================
+// INT8 blk32 PACKED GDN RECURRENT STATE KERNELS (0.80 MiB/layer vs 1.50 MiB, 1.88x smaller!)
+// Layout per (row, hv): int8[136, 128] = 17,408 B:
+//   bytes [0..16383]:     int8 q[128][128]  (row-major [k, v], symmetric [-127, 127])
+//   bytes [16384..17407]: __half scale[4][128] (per-(k_blk32, v) FP16 scale, ZERO syncthreads!)
+// ============================================================================
+
+__device__ __forceinline__ void gdn_i8_load_tile(
+    const int8_t * __restrict__ head_base, int ty, int tx, float h0[32], float h1[32]
+) {
+    const __half2 sh = *reinterpret_cast<const __half2 *>(head_base + 16384 + ty * 256 + tx * 4);
+    const float2 sf = __half22float2(sh);
+    const uint16_t * qp = reinterpret_cast<const uint16_t *>(head_base + (ty * 32) * 128 + tx * 2);
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        uint16_t raw;
+        asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(raw) : "l"(qp + k * 64));
+        const int8_t q0 = static_cast<int8_t>(raw & 0xFFu);
+        const int8_t q1 = static_cast<int8_t>(raw >> 8);
+        h0[k] = static_cast<float>(q0) * sf.x;
+        h1[k] = static_cast<float>(q1) * sf.y;
+    }
+}
+
+__device__ __forceinline__ void gdn_i8_store_tile(
+    int8_t * __restrict__ head_base, int ty, int tx, const float h0[32], const float h1[32]
+) {
+    float amax0 = 0.0f, amax1 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        amax0 = fmaxf(amax0, fabsf(h0[k]));
+        amax1 = fmaxf(amax1, fabsf(h1[k]));
+    }
+    const float sc0 = (amax0 > 0.0f) ? fmaxf(amax0 * (1.0f / 127.0f), 1e-7f) : 0.0f;
+    const float sc1 = (amax1 > 0.0f) ? fmaxf(amax1 * (1.0f / 127.0f), 1e-7f) : 0.0f;
+    const __half2 sh = __floats2half2_rn(sc0, sc1);
+    *reinterpret_cast<__half2 *>(head_base + 16384 + ty * 256 + tx * 4) = sh;
+    const float2 sf = __half22float2(sh);
+    const float inv0 = (sf.x > 0.0f) ? (1.0f / sf.x) : 0.0f;
+    const float inv1 = (sf.y > 0.0f) ? (1.0f / sf.y) : 0.0f;
+    uint16_t * qp = reinterpret_cast<uint16_t *>(head_base + (ty * 32) * 128 + tx * 2);
+    #pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        int i0 = __float2int_rn(h0[k] * inv0);
+        int i1 = __float2int_rn(h1[k] * inv1);
+        i0 = max(-127, min(127, i0));
+        i1 = max(-127, min(127, i1));
+        const uint16_t packed = static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(i0)))
+                              | (static_cast<uint16_t>(static_cast<uint8_t>(static_cast<int8_t>(i1))) << 8);
+        asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(qp + k * 64), "h"(packed));
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void qwen4_gdn_spec_chunk_recurrent_i8_kernel(
+    const __nv_bfloat16 * __restrict__ conv_qkv,
+    const __nv_bfloat16 * __restrict__ alpha_p,
+    const __nv_bfloat16 * __restrict__ beta_p,
+    const float * __restrict__ dt_bias_p,
+    const float * __restrict__ ssm_a_p,
+    const int8_t * __restrict__ ssm_state_in,
+    int8_t * __restrict__ ssm_state_out,
+    __nv_bfloat16 * __restrict__ out_p,
+    float * __restrict__ rec_k,
+    float * __restrict__ rec_delta,
+    float * __restrict__ rec_decay,
+    const int * __restrict__ cu_seqlens,
+    const int * __restrict__ state_idx_in,
+    int64_t stride_qkv_t,
+    int64_t stride_a_t,
+    int64_t stride_b_t,
+    int64_t stride_in_r,
+    int64_t stride_out_r,
+    int64_t stride_st_h,
+    int num_k_heads, int num_v_heads,
+    int max_w, int step_offset,
+    float q_scale, float eps
+) {
+    const int req = blockIdx.y;
+    const int hv  = blockIdx.x;
+    const int q_start = cu_seqlens[req];
+    const int q_end   = cu_seqlens[req + 1];
+    const int W = q_end - q_start;
+    if (W <= 0) return;
+    const int srow = state_idx_in[req];
+    if (srow < 0) return;
+
+    const int tid = threadIdx.x;
+    const int tx  = tid & 63;
+    const int ty  = tid >> 6;
+    const int hk  = hv % num_k_heads;
+
+    __shared__ float sm_q[8][128];
+    __shared__ float sm_k[8][128];
+    __shared__ float sm_qsq[8][4];
+    __shared__ float sm_ksq[8][4];
+    __shared__ float sm_dec[8];
+    __shared__ float sm_beta[8];
+    __shared__ float sm_vp0[4][64];
+    __shared__ float sm_vp1[4][64];
+    __shared__ float sm_o0[4][64];
+    __shared__ float sm_o1[4][64];
+
+    const float dt_b = dt_bias_p[hv];
+    const float a_val = ssm_a_p[hv];
+    const int k_base = num_k_heads * 128;
+    const int v_base = 2 * num_k_heads * 128;
+
+    for (int step = 0; step < W; ++step) {
+        const int tok = q_start + step;
+        const __nv_bfloat16 * row_qkv = conv_qkv + (int64_t)tok * stride_qkv_t;
+        if (tid < 128) {
+            float qv = __bfloat162float(__ldg(row_qkv + hk * 128 + tid));
+            sm_q[step][tid] = qv;
+            float sq = gdn_warp_reduce_sum(qv * qv);
+            if ((tid & 31) == 0) sm_qsq[step][tid >> 5] = sq;
+        } else {
+            int ki = tid - 128;
+            float kv = __bfloat162float(__ldg(row_qkv + k_base + hk * 128 + ki));
+            sm_k[step][ki] = kv;
+            float sq = gdn_warp_reduce_sum(kv * kv);
+            if ((ki & 31) == 0) sm_ksq[step][ki >> 5] = sq;
+        }
+    }
+    if (tid < W) {
+        const int tok = q_start + tid;
+        float ar = __bfloat162float(alpha_p[(int64_t)tok * stride_a_t + hv]);
+        float br = __bfloat162float(beta_p[(int64_t)tok * stride_b_t + hv]);
+        float xsp = ar + dt_b;
+        float sp = (xsp > 20.0f) ? xsp : __logf(1.0f + __expf(xsp));
+        float dec = __expf(sp * a_val);
+        sm_dec[tid] = dec;
+        sm_beta[tid] = 1.0f / (1.0f + __expf(-br));
+        rec_decay[((int64_t)req * max_w + step_offset + tid) * num_v_heads + hv] = dec;
+    }
+    __syncthreads();
+
+    for (int step = 0; step < W; ++step) {
+        if (tid < 128) {
+            float qinv = rsqrtf(sm_qsq[step][0] + sm_qsq[step][1] + sm_qsq[step][2] + sm_qsq[step][3] + eps) * q_scale;
+            sm_q[step][tid] *= qinv;
+        } else {
+            int ki = tid - 128;
+            float kinv = rsqrtf(sm_ksq[step][0] + sm_ksq[step][1] + sm_ksq[step][2] + sm_ksq[step][3] + eps);
+            float kn = sm_k[step][ki] * kinv;
+            sm_k[step][ki] = kn;
+            if (hv < num_k_heads) {
+                rec_k[(((int64_t)req * max_w + step_offset + step) * num_k_heads + hk) * 128 + ki] = kn;
+            }
+        }
+    }
+
+    float h0[32], h1[32];
+    gdn_i8_load_tile(ssm_state_in + (int64_t)srow * stride_in_r + (int64_t)hv * stride_st_h, ty, tx, h0, h1);
+    __syncthreads();
+
+    for (int step = 0; step < W; ++step) {
+        const int tok = q_start + step;
+        const float decay = sm_dec[step];
+        const float beta  = sm_beta[step];
+        const float * kp = &sm_k[step][ty * 32];
+        const float * qp = &sm_q[step][ty * 32];
+
+        float vp0 = 0.0f, vp1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float kv = kp[k];
+            h0[k] *= decay;
+            h1[k] *= decay;
+            vp0 = __fmaf_rn(h0[k], kv, vp0);
+            vp1 = __fmaf_rn(h1[k], kv, vp1);
+        }
+        sm_vp0[ty][tx] = vp0;
+        sm_vp1[ty][tx] = vp1;
+        __syncthreads();
+
+        float v_pred0 = sm_vp0[0][tx] + sm_vp0[1][tx] + sm_vp0[2][tx] + sm_vp0[3][tx];
+        float v_pred1 = sm_vp1[0][tx] + sm_vp1[1][tx] + sm_vp1[2][tx] + sm_vp1[3][tx];
+
+        const __nv_bfloat162 v2 = *reinterpret_cast<const __nv_bfloat162 *>(
+            conv_qkv + (int64_t)tok * stride_qkv_t + v_base + hv * 128 + 2 * tx
+        );
+        float2 vf = __bfloat1622float2(v2);
+        float d0 = beta * (vf.x - v_pred0);
+        float d1 = beta * (vf.y - v_pred1);
+
+        if (ty == 0) {
+            float * rd = rec_delta + (((int64_t)req * max_w + step_offset + step) * num_v_heads + hv) * 128 + 2 * tx;
+            rd[0] = d0;
+            rd[1] = d1;
+        }
+
+        float o0 = 0.0f, o1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float kv = kp[k];
+            float qv = qp[k];
+            h0[k] = __fmaf_rn(kv, d0, h0[k]);
+            h1[k] = __fmaf_rn(kv, d1, h1[k]);
+            o0 = __fmaf_rn(h0[k], qv, o0);
+            o1 = __fmaf_rn(h1[k], qv, o1);
+        }
+        sm_o0[ty][tx] = o0;
+        sm_o1[ty][tx] = o1;
+        __syncthreads();
+
+        if (ty == 0) {
+            float out0 = sm_o0[0][tx] + sm_o0[1][tx] + sm_o0[2][tx] + sm_o0[3][tx];
+            float out1 = sm_o1[0][tx] + sm_o1[1][tx] + sm_o1[2][tx] + sm_o1[3][tx];
+            *reinterpret_cast<__nv_bfloat162 *>(out_p + ((int64_t)tok * num_v_heads + hv) * 128 + 2 * tx) =
+                __floats2bfloat162_rn(out0, out1);
+        }
+    }
+
+    if (ssm_state_out != nullptr) {
+        gdn_i8_store_tile(ssm_state_out + (int64_t)req * stride_out_r + (int64_t)hv * stride_st_h, ty, tx, h0, h1);
+    }
+}
+
+__launch_bounds__(256, 2)
+__global__ void qwen4_gdn_recurrent_i8_kernel(
+    const __nv_bfloat16 * __restrict__ conv_qkv,
+    const __nv_bfloat16 * __restrict__ alpha_p,
+    const __nv_bfloat16 * __restrict__ beta_p,
+    const float * __restrict__ dt_bias_p,
+    const float * __restrict__ ssm_a_p,
+    int8_t * __restrict__ ssm_state,
+    __nv_bfloat16 * __restrict__ out_p,
+    const int * __restrict__ cu_seqlens,
+    const int * __restrict__ state_idx,
+    int64_t stride_qkv_t,
+    int64_t stride_a_t,
+    int64_t stride_b_t,
+    int64_t stride_st_r,
+    int64_t stride_st_h,
+    int num_k_heads, int num_v_heads,
+    float q_scale, float eps
+) {
+    const int req = blockIdx.y;
+    const int hv  = blockIdx.x;
+    const int q_start = cu_seqlens[req];
+    const int q_end   = cu_seqlens[req + 1];
+    if (q_end <= q_start) return;
+    const int srow = state_idx[req];
+    if (srow < 0) return;
+
+    const int tid = threadIdx.x;
+    const int tx  = tid & 63;
+    const int ty  = tid >> 6;
+    const int hk  = hv % num_k_heads;
+
+    __shared__ float sm_q[128];
+    __shared__ float sm_k[128];
+    __shared__ float sm_qsq[4];
+    __shared__ float sm_ksq[4];
+    __shared__ float sm_vp0[4][64];
+    __shared__ float sm_vp1[4][64];
+    __shared__ float sm_o0[4][64];
+    __shared__ float sm_o1[4][64];
+    __shared__ float sm_dec_b[2];
+
+    const float dt_b = dt_bias_p[hv];
+    const float a_val = ssm_a_p[hv];
+    const int k_base = num_k_heads * 128;
+    const int v_base = 2 * num_k_heads * 128;
+
+    int8_t * head_ptr = ssm_state + (int64_t)srow * stride_st_r + (int64_t)hv * stride_st_h;
+    float h0[32], h1[32];
+    gdn_i8_load_tile(head_ptr, ty, tx, h0, h1);
+
+    for (int tok = q_start; tok < q_end; ++tok) {
+        const __nv_bfloat16 * row_qkv = conv_qkv + (int64_t)tok * stride_qkv_t;
+        if (tid < 128) {
+            float qv = __bfloat162float(__ldg(row_qkv + hk * 128 + tid));
+            sm_q[tid] = qv;
+            float sq = gdn_warp_reduce_sum(qv * qv);
+            if ((tid & 31) == 0) sm_qsq[tid >> 5] = sq;
+        } else {
+            int ki = tid - 128;
+            float kv = __bfloat162float(__ldg(row_qkv + k_base + hk * 128 + ki));
+            sm_k[ki] = kv;
+            float sq = gdn_warp_reduce_sum(kv * kv);
+            if ((ki & 31) == 0) sm_ksq[ki >> 5] = sq;
+        }
+        if (tid == 0) {
+            float ar = __bfloat162float(alpha_p[(int64_t)tok * stride_a_t + hv]);
+            float br = __bfloat162float(beta_p[(int64_t)tok * stride_b_t + hv]);
+            float xsp = ar + dt_b;
+            float sp = (xsp > 20.0f) ? xsp : __logf(1.0f + __expf(xsp));
+            sm_dec_b[0] = __expf(sp * a_val);
+            sm_dec_b[1] = 1.0f / (1.0f + __expf(-br));
+        }
+        __syncthreads();
+
+        if (tid < 128) {
+            float qinv = rsqrtf(sm_qsq[0] + sm_qsq[1] + sm_qsq[2] + sm_qsq[3] + eps) * q_scale;
+            sm_q[tid] *= qinv;
+        } else {
+            int ki = tid - 128;
+            float kinv = rsqrtf(sm_ksq[0] + sm_ksq[1] + sm_ksq[2] + sm_ksq[3] + eps);
+            sm_k[ki] *= kinv;
+        }
+        __syncthreads();
+
+        const float decay = sm_dec_b[0];
+        const float beta  = sm_dec_b[1];
+        const float * kp = &sm_k[ty * 32];
+        const float * qp = &sm_q[ty * 32];
+
+        float vp0 = 0.0f, vp1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float kv = kp[k];
+            h0[k] *= decay;
+            h1[k] *= decay;
+            vp0 = __fmaf_rn(h0[k], kv, vp0);
+            vp1 = __fmaf_rn(h1[k], kv, vp1);
+        }
+        sm_vp0[ty][tx] = vp0;
+        sm_vp1[ty][tx] = vp1;
+        __syncthreads();
+
+        float v_pred0 = sm_vp0[0][tx] + sm_vp0[1][tx] + sm_vp0[2][tx] + sm_vp0[3][tx];
+        float v_pred1 = sm_vp1[0][tx] + sm_vp1[1][tx] + sm_vp1[2][tx] + sm_vp1[3][tx];
+
+        const __nv_bfloat162 v2 = *reinterpret_cast<const __nv_bfloat162 *>(
+            row_qkv + v_base + hv * 128 + 2 * tx
+        );
+        float2 vf = __bfloat1622float2(v2);
+        float d0 = beta * (vf.x - v_pred0);
+        float d1 = beta * (vf.y - v_pred1);
+
+        float o0 = 0.0f, o1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            float kv = kp[k];
+            float qv = qp[k];
+            h0[k] = __fmaf_rn(kv, d0, h0[k]);
+            h1[k] = __fmaf_rn(kv, d1, h1[k]);
+            o0 = __fmaf_rn(h0[k], qv, o0);
+            o1 = __fmaf_rn(h1[k], qv, o1);
+        }
+        sm_o0[ty][tx] = o0;
+        sm_o1[ty][tx] = o1;
+        __syncthreads();
+
+        if (ty == 0) {
+            float out0 = sm_o0[0][tx] + sm_o0[1][tx] + sm_o0[2][tx] + sm_o0[3][tx];
+            float out1 = sm_o1[0][tx] + sm_o1[1][tx] + sm_o1[2][tx] + sm_o1[3][tx];
+            *reinterpret_cast<__nv_bfloat162 *>(out_p + ((int64_t)tok * num_v_heads + hv) * 128 + 2 * tx) =
+                __floats2bfloat162_rn(out0, out1);
+        }
+        __syncthreads();
+    }
+
+    gdn_i8_store_tile(head_ptr, ty, tx, h0, h1);
+}
+
+__launch_bounds__(256, 2)
+__global__ void qwen4_gdn_commit_recurrent_all_i8_kernel(
+    uint8_t * __restrict__ backing,
+    const float * __restrict__ rec_k,     // [L, B, W, num_k_heads, 128]
+    const float * __restrict__ rec_delta, // [L, B, W, num_v_heads, 128]
+    const float * __restrict__ rec_decay, // [L, B, W, num_v_heads]
+    const int * __restrict__ state_idx,
+    const int * __restrict__ counts,
+    int64_t rec_base_off,
+    int64_t rec_layer_stride,
+    int64_t row_bytes,
+    int num_k_heads, int num_v_heads,
+    int B, int max_w
+) {
+    const int layer = blockIdx.z;
+    const int req   = blockIdx.y;
+    const int hv    = blockIdx.x;
+    const int cnt   = counts[req];
+    if (cnt <= 0) return;
+    const int srow = state_idx[req];
+    if (srow < 0) return;
+
+    const int tid = threadIdx.x;
+    const int tx  = tid & 63;
+    const int ty  = tid >> 6;
+    const int hk  = hv % num_k_heads;
+
+    int8_t * head_ptr = reinterpret_cast<int8_t *>(
+        backing + (int64_t)srow * row_bytes + rec_base_off + (int64_t)layer * rec_layer_stride + (int64_t)hv * (136 * 128)
+    );
+    float h0[32], h1[32];
+    gdn_i8_load_tile(head_ptr, ty, tx, h0, h1);
+
+    for (int t = 0; t < cnt; ++t) {
+        const float decay = rec_decay[(((int64_t)layer * B + req) * max_w + t) * num_v_heads + hv];
+        const float * kp = rec_k + ((((int64_t)layer * B + req) * max_w + t) * num_k_heads + hk) * 128 + ty * 32;
+        const float * dp = rec_delta + ((((int64_t)layer * B + req) * max_w + t) * num_v_heads + hv) * 128 + 2 * tx;
+        const float d0 = dp[0];
+        const float d1 = dp[1];
+        #pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float kv = kp[k];
+            h0[k] = __fmaf_rn(kv, d0, h0[k] * decay);
+            h1[k] = __fmaf_rn(kv, d1, h1[k] * decay);
+        }
+    }
+
+    gdn_i8_store_tile(head_ptr, ty, tx, h0, h1);
+}
+
+void qwen4_gdn_spec_chunk_recurrent_i8_cuda(
+    torch::Tensor conv_qkv, torch::Tensor alpha, torch::Tensor beta,
+    torch::Tensor dt_bias, torch::Tensor ssm_a,
+    torch::Tensor ssm_state_in, c10::optional<torch::Tensor> ssm_state_out,
+    torch::Tensor out, torch::Tensor rec_k, torch::Tensor rec_delta, torch::Tensor rec_decay,
+    torch::Tensor cu_seqlens, torch::Tensor state_idx_in,
+    int64_t num_k_heads, int64_t num_v_heads,
+    double q_scale, double eps,
+    int64_t layer_slot, int64_t step_offset
+) {
+    const int B = (int)state_idx_in.size(0);
+    const int max_w = (int)rec_decay.size(2);
+    const int64_t k_slot_off = layer_slot * rec_k.stride(0);
+    const int64_t d_slot_off = layer_slot * rec_delta.stride(0);
+    const int64_t y_slot_off = layer_slot * rec_decay.stride(0);
+    int8_t * s_out_ptr = ssm_state_out.has_value() ? ssm_state_out->data_ptr<int8_t>() : nullptr;
+    const int64_t stride_out_r = ssm_state_out.has_value() ? ssm_state_out->stride(0) : 0;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    dim3 grid((int)num_v_heads, B);
+    qwen4_gdn_spec_chunk_recurrent_i8_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(conv_qkv.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(alpha.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(beta.data_ptr()),
+        dt_bias.data_ptr<float>(),
+        ssm_a.data_ptr<float>(),
+        ssm_state_in.data_ptr<int8_t>(),
+        s_out_ptr,
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+        rec_k.data_ptr<float>() + k_slot_off,
+        rec_delta.data_ptr<float>() + d_slot_off,
+        rec_decay.data_ptr<float>() + y_slot_off,
+        cu_seqlens.data_ptr<int32_t>(),
+        state_idx_in.data_ptr<int32_t>(),
+        conv_qkv.stride(0), alpha.stride(0), beta.stride(0),
+        ssm_state_in.stride(0), stride_out_r, ssm_state_in.stride(1),
+        (int)num_k_heads, (int)num_v_heads, max_w, (int)step_offset,
+        (float)q_scale, (float)eps
+    );
+}
+
+void qwen4_gdn_recurrent_i8_cuda(
+    torch::Tensor conv_qkv, torch::Tensor alpha, torch::Tensor beta,
+    torch::Tensor dt_bias, torch::Tensor ssm_a,
+    torch::Tensor ssm_state, torch::Tensor out,
+    torch::Tensor cu_seqlens, torch::Tensor state_idx,
+    int64_t num_k_heads, int64_t num_v_heads,
+    double q_scale, double eps
+) {
+    const int B = (int)state_idx.size(0);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    dim3 grid((int)num_v_heads, B);
+    qwen4_gdn_recurrent_i8_kernel<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16 *>(conv_qkv.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(alpha.data_ptr()),
+        reinterpret_cast<const __nv_bfloat16 *>(beta.data_ptr()),
+        dt_bias.data_ptr<float>(),
+        ssm_a.data_ptr<float>(),
+        ssm_state.data_ptr<int8_t>(),
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
+        cu_seqlens.data_ptr<int32_t>(),
+        state_idx.data_ptr<int32_t>(),
+        conv_qkv.stride(0), alpha.stride(0), beta.stride(0),
+        ssm_state.stride(0), ssm_state.stride(1),
+        (int)num_k_heads, (int)num_v_heads, (float)q_scale, (float)eps
+    );
+}
+
+void qwen4_gdn_commit_recurrent_all_i8_cuda(
+    torch::Tensor backing,
+    torch::Tensor rec_k, torch::Tensor rec_delta, torch::Tensor rec_decay,
+    torch::Tensor state_idx, torch::Tensor counts,
+    int64_t rec_base_off, int64_t rec_layer_stride, int64_t row_bytes,
+    int64_t num_layers, int64_t num_k_heads, int64_t num_v_heads
+) {
+    const int B = (int)state_idx.size(0);
+    const int max_w = (int)rec_decay.size(2);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    dim3 grid((int)num_v_heads, B, (int)num_layers);
+    qwen4_gdn_commit_recurrent_all_i8_kernel<<<grid, 256, 0, stream>>>(
+        backing.data_ptr<uint8_t>(),
+        rec_k.data_ptr<float>(),
+        rec_delta.data_ptr<float>(),
+        rec_decay.data_ptr<float>(),
+        state_idx.data_ptr<int32_t>(),
+        counts.data_ptr<int32_t>(),
+        rec_base_off, rec_layer_stride, row_bytes,
+        (int)num_k_heads, (int)num_v_heads, B, max_w
+    );
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("moe_nvfp4_decode_bf16",  &launch_decode_v3<0>,  "SM87 v3 NVFP4 MoE decode",
           py::arg("x"), py::arg("w13_q"), py::arg("w13_s"), py::arg("w13_outer"),
@@ -3934,4 +4611,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qwen4_gdn_spec_chunk_conv_cuda", &qwen4_gdn_spec_chunk_conv_cuda, "Fused Split-Verify GDN conv1d with direct spec offset + state carry");
     m.def("qwen4_gdn_spec_chunk_recurrent_cuda", &qwen4_gdn_spec_chunk_recurrent_cuda, "Fused Split-Verify GDN recurrence with direct spec offset + state carry");
     m.def("qwen4_vocab_top63_i32", &qwen4_vocab_top63_i32, "Zero-workspace 2-pass top-63 over vocab logits (~25us, 4 KiB scratch)");
+    m.def("qwen4_shortlist_early_reject_i32", &qwen4_shortlist_early_reject_i32, "Fused greedy+stochastic exact shortlist early-reject kernel (~3us)");
+    m.def("qwen4_gdn_spec_chunk_recurrent_i8_cuda", &qwen4_gdn_spec_chunk_recurrent_i8_cuda, "INT8 blk32 Split-Verify GDN recurrence (1.88x smaller state)");
+    m.def("qwen4_gdn_recurrent_i8_cuda", &qwen4_gdn_recurrent_i8_cuda, "INT8 blk32 in-place GDN recurrence (decode + prefill)");
+    m.def("qwen4_gdn_commit_recurrent_all_i8_cuda", &qwen4_gdn_commit_recurrent_all_i8_cuda, "Batched INT8 blk32 speculative GDN commit across all layers");
 }

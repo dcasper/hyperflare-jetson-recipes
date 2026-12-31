@@ -26,6 +26,7 @@ from hyperflare_jetson_recipes.components.nvfp4_moe import (
     qwen4_gdn_norm_sigmoid_bf16,
     qwen4_gdn_spec_chunk_conv_cuda,
     qwen4_gdn_spec_chunk_recurrent_cuda,
+    qwen4_gdn_spec_chunk_recurrent_i8_cuda,
     qwen4_hc_combine_bf16,
     qwen4_hc_norm_bf16,
     qwen4_hc_pack_fp8,
@@ -329,6 +330,9 @@ class PreparedQwen4Decoder:
         M = int(recv_pkt.shape[0])
         res_hc = qwen4_hc_unpack_fp8(recv_pkt[:, :fp8_row_bytes].contiguous(), hc, H, d_active_m=d_active_m)
         taps = recv_pkt[:, fp8_row_bytes:].contiguous().view(torch.bfloat16).reshape(M, n_in_taps * H)
+        if d_active_m is not None:
+            row_idx = torch.arange(M, device=taps.device, dtype=torch.int32)
+            taps = torch.where((row_idx < d_active_m[0])[:, None], taps, 0)
         return res_hc, taps
 
     def _hc_head_mix(self, res_hc: torch.Tensor, d_active_m: torch.Tensor | None = None) -> torch.Tensor:
@@ -474,7 +478,12 @@ class PreparedQwen4Decoder:
                     cu_q_i32, state_rows_i32,
                     slot, spec_step_offset,
                 )
-                qwen4_gdn_spec_chunk_recurrent_cuda(
+                _gdn_rec_fn = (
+                    qwen4_gdn_spec_chunk_recurrent_i8_cuda
+                    if s_in.dtype == torch.int8
+                    else qwen4_gdn_spec_chunk_recurrent_cuda
+                )
+                _gdn_rec_fn(
                     conv_out_buf, alpha, beta, lw.ssm_dt_bias, lw.ssm_a,
                     s_in, None if spec_is_last_chunk else ssm_state_override,
                     gdn_out_buf, spec_records.k_norm, spec_records.delta, spec_records.decay,
@@ -673,9 +682,10 @@ class PreparedQwen4Decoder:
             zero_row_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
             if spec_records is not None and gdn_layer_ids:
                 for lid in gdn_layer_ids:
+                    _rec_reg = self.pool.region(f"layer{lid}.recurrent")
                     verify_gdn_tmp[lid] = (
                         torch.empty((1, 3, cfg.gdn_conv_channels), dtype=torch.bfloat16, device=self.device),
-                        torch.empty((1, cfg.ssm_num_v_heads, cfg.ssm_head_dim, cfg.ssm_head_dim), dtype=torch.bfloat16, device=self.device),
+                        torch.empty((1, *_rec_reg.shape[1:]), dtype=_rec_reg.dtype, device=self.device),
                     )
 
             in_buf: torch.Tensor | None = None
@@ -683,6 +693,7 @@ class PreparedQwen4Decoder:
             finished_hc: list[torch.Tensor | None] = [None] * n_chunks
             finished_h: list[torch.Tensor | None] = [None] * n_chunks
             finished_taps: list[torch.Tensor | None] = [None] * n_chunks
+            finished_live: list[torch.Tensor | None] = [None] * n_chunks
             W = self.world_size
             out_row_bytes = fp8_row_bytes + self.out_taps * H * 2
             in_row_bytes = fp8_row_bytes + self.in_taps * H * 2
@@ -804,6 +815,10 @@ class PreparedQwen4Decoder:
                     )
                     del recv_pkt
                     if self.rank == 0:
+                        if early_reject and d_recv_m is not None:
+                            finished_live[ci_recv] = (
+                                torch.arange(M_c, device=self.device, dtype=torch.int32) < d_recv_m[0]
+                            )
                         if return_all_hc:
                             finished_hc[ci_recv] = unpacked_hc
                         else:
@@ -874,6 +889,10 @@ class PreparedQwen4Decoder:
             finished_taps.clear()
             sampled_h = final_h[m.sample_indices].contiguous()
             logits = None if (verify_chunk_fn is not None and verify_produces_logits) else self.project_logits(sampled_h)
+            if logits is not None and early_reject and all(f is not None for f in finished_live):
+                row_live = torch.cat([f for f in finished_live], dim=0)[m.sample_indices]  # type: ignore[arg-type]
+                logits = logits.clone()
+                logits[:, 0] = torch.where(row_live, logits[:, 0], torch.full_like(logits[:, 0], 20.0))
             if return_aux_taps:
                 if defer_ple_commit:
                     return sampled_h, logits, aux_taps, ple_deferred

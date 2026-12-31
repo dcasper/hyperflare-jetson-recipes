@@ -9,7 +9,7 @@ import os
 
 from types import MappingProxyType
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
 from ignition.parameters import SpeculationParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 from ignition.preparation.rank_group import prepare_group
@@ -17,7 +17,20 @@ from ignition.preparation.rank_group import prepare_group
 from .bootstrap import PreparationConfig, Qwen4Parameters, prepare as prepare_model
 from .config import PAGE_TOKENS
 
-SAMPLING_DEFAULTS = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
+SAMPLING_DEFAULTS = SamplingDefaults(
+    temperature=0.6,
+    top_p=0.95,
+    top_k=20,
+    ranges={
+        "temperature": SamplingRange(1e-6, 2.0),
+        "top_p": SamplingRange(1e-6, 1.0),
+        "top_k": SamplingRange(-1, 1000),
+        "min_p": SamplingRange(0.0, 1.0),
+        "presence_penalty": SamplingRange(0.0, 2.0),
+        "frequency_penalty": SamplingRange(0.0, 2.0),
+        "repetition_penalty": SamplingRange(1.0, 2.0),
+    },
+)
 
 
 def prepare(

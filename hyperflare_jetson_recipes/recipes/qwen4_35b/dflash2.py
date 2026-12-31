@@ -34,6 +34,11 @@ from hyperflare_jetson_recipes.components.gated_delta_sm87 import (
     gdn_commit_all,
 )
 from hyperflare_jetson_recipes.components.grouped_convolution_sm87 import Q8GroupedConvolution
+from hyperflare_jetson_recipes.components.nvfp4_moe import (
+    qwen4_q4_0_shortlist_logits_f32,
+    qwen4_shortlist_early_reject_i32,
+    qwen4_vocab_top63_i32,
+)
 from hyperflare_jetson_recipes.components.pq2_q8_linear import (
     Q4Linear,
     Q8Linear,
@@ -50,6 +55,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
 )
 from hyperflare_jetson_recipes.components.speculation import (
     DRAFT_RNG_DOMAIN,
+    TARGET_RNG_DOMAIN,
     PreparedSpeculativeCommit,
     PreparedSpeculativeDistributions,
     PreparedStochasticVerification,
@@ -372,6 +378,7 @@ class PreparedQwen4DFlash2Context:
         df_cfg = self.df_cfg
         swa = self.kv_state.swa
         T = int(aux_c.shape[0])
+        aux_c = torch.where(valid_c[:, None], aux_c, 0)
         proj = self.fc(aux_c)
         pn = fused_add_rmsnorm(proj, None, self.df.enc_norm, torch.empty_like(proj), df_cfg.rms_norm_eps)
         kv = self.ctx_kv(pn)
@@ -573,7 +580,15 @@ class PreparedQwen4DFlash2Draft:
         logits = self.lm_head(normed_pred).unsqueeze(0)  # [1, w-1, V]
         unary, shortlist_ids = self.selector.prepare_shortlists(logits)
         sel_feats = self.selector.prepare_features(normed_pred.unsqueeze(0))
-        return unary, shortlist_ids, sel_feats
+        er_top63 = None
+        if self.width in (4, 6, 8):
+            sl_vals = torch.empty((512,), dtype=torch.float32, device=dev)
+            sl_ids = torch.empty((512,), dtype=torch.int32, device=dev)
+            er_top63 = torch.empty((self.width - 1, 63), dtype=torch.int32, device=dev)
+            for _i in range(self.width - 2):
+                qwen4_vocab_top63_i32(logits[0, _i], sl_vals, sl_ids, er_top63[_i])
+            er_top63[self.width - 2].fill_(-1)
+        return unary, shortlist_ids, sel_feats, er_top63
 
 
 class PreparedQwen4DFlash2Prefill:
@@ -823,6 +838,7 @@ class PreparedQwen4DFlash2Round:
         draft_support_ids = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
         draft_support_probs = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
         valid_draft = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+        er_top63 = None
 
         if self.draft is not None:
             seed = req.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
@@ -833,7 +849,7 @@ class PreparedQwen4DFlash2Round:
             draft_tok_ids = torch.full((blk,), self.df_cfg.mask_token_id, dtype=torch.int32, device=device)
             draft_tok_ids[0] = torch.where(active[0], pending[0].to(torch.int32), torch.zeros((), dtype=torch.int32, device=device))
             req_gen = req.generation[safe][0]
-            unary, shortlist_ids, sel_feats = self.draft(draft_tok_ids, before.to(torch.int32), req_gen)
+            unary, shortlist_ids, sel_feats, er_top63 = self.draft(draft_tok_ids, before.to(torch.int32), req_gen)
 
             markov_token = torch.where(active, pending, 0)
             prop_scratch = {
@@ -912,51 +928,60 @@ class PreparedQwen4DFlash2Round:
         )
 
         if self.use_early_reject:
-            logits_bw = torch.zeros((b, w, cfg.vocab_size), dtype=torch.bfloat16, device=device)
+            assert self.target_decoder.lm_head is not None
             n_chunks = w // 2
-            one_i32 = torch.ones((1,), dtype=torch.int32, device=device)
             two_i32 = torch.full((1,), 2, dtype=torch.int32, device=device)
             zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
-            params0 = req.parameters[safe][0]
-            can_fast_er = (
-                (params0[0] <= 1e-3)
-                & (params0[3] == 1.0)
-                & (params0[4] == 0.0)
-                & (params0[5] == 0.0)
-                & (req.grammar_enabled[safe][0] == 0)
-            )
+            params0 = req.parameters[safe][0].contiguous()
+            top_k_i32 = req.top_k[safe][:1].to(torch.int32).contiguous()
+            gram_i32 = req.grammar_enabled[safe][:1].to(torch.int32).contiguous()
+            ver_seed = (req.seed.view(torch.int64)[safe] ^ TARGET_RNG_DOMAIN)[:1].contiguous()
+            ver_off = torch.where(
+                self.rng.generation[safe] == req.generation[safe], self.rng.target_offset[safe], 0
+            )[:1].contiguous()
+            # Build [w - 1, 64] shortlist IDs from DFlash-2's full-vocab top-63 (4 KiB scratch, 94% greedy / 87% stoch recall!)
+            er_cand_ids = torch.cat(
+                (
+                    drafts[0, :, None].to(torch.int32),
+                    er_top63 if er_top63 is not None else draft_support_ids[0].to(torch.int32),
+                ),
+                dim=1,
+            ).contiguous()
+            p_draft_all = (
+                draft_support_probs[0] * (draft_support_ids[0] == drafts[0, :, None])
+            ).sum(dim=1).contiguous()
+            lm_qs = self.target_decoder.lm_head.qs
+            lm_sc = self.target_decoder.lm_head.scales
 
             def _verify_chunk_fn(ci: int, chunk_hc: torch.Tensor, alive_i32: torch.Tensor) -> torch.Tensor:
-                # Guarded head_mix + lm_head on 2 tokens (skips in <10us if dead!)
+                if ci == n_chunks - 1:
+                    return alive_i32
                 chunk_live = (alive_i32 > 0) & (t_lengths[:1] > (2 * ci))
                 m_guard = torch.where(chunk_live, two_i32, zero_i32)
                 chunk_h = self.target_decoder._hc_head_mix(chunk_hc, d_active_m=m_guard)
-                c_logits = self.target_decoder.lm_head(chunk_h.contiguous(), d_active_m=m_guard)
-                c_logits = torch.where(chunk_live[:, None], c_logits, 0)
-                logits_bw[:, 2 * ci : 2 * ci + 2, :].copy_(c_logits.view(1, 2, cfg.vocab_size))
+                c_ids = er_cand_ids[2 * ci : 2 * ci + 2]
+                sl_logits = qwen4_q4_0_shortlist_logits_f32(
+                    lm_qs, lm_sc, chunk_h, c_ids, cfg.vocab_size, d_active_m=m_guard,
+                )
+                return qwen4_shortlist_early_reject_i32(
+                    sl_logits, c_ids,
+                    p_draft_all[2 * ci : 2 * ci + 2],
+                    valid_draft[0, 2 * ci : 2 * ci + 2],
+                    ver_seed, ver_off, params0, top_k_i32, gram_i32, t_lengths[:1],
+                    alive_i32, ci, 0.75,
+                )
 
-                if ci == n_chunks - 1:
-                    return alive_i32
-                # Zero-overhead exact argmax check on raw logits for greedy + neutral penalties;
-                # keeps alive=1 for stochastic / penalized / grammar-constrained requests so
-                # single batched target_dist + verify handles them with 100% mathematical exactness.
-                d0 = drafts[0, 2 * ci]
-                d1 = drafts[0, 2 * ci + 1]
-                arg0 = c_logits[0].argmax()
-                arg1 = c_logits[1].argmax()
-                ok0 = (~can_fast_er) | (~valid_draft[0, 2 * ci]) | (arg0 == d0)
-                ok1 = (~can_fast_er) | (~valid_draft[0, 2 * ci + 1]) | (arg1 == d1)
-                has_more = (t_lengths[0] > (2 * ci + 2))
-                still_alive = (alive_i32[0] > 0) & ok0 & ok1 & has_more
-                return torch.where(still_alive, one_i32, zero_i32)
-
-            sample_hidden, _, aux_taps, ple_deferred = self.target_decoder(
+            sample_hidden, logits, aux_taps, ple_deferred = self.target_decoder(
                 target_meta,
                 spec_records=spec_records,
                 return_aux_taps=True,
                 defer_ple_commit=True,
                 verify_chunk_fn=_verify_chunk_fn,
+                verify_produces_logits=False,
             )
+            assert logits is not None
+            logits_bw = logits.view(b, w, cfg.vocab_size)
+            del logits
         else:
             sample_hidden, logits, aux_taps, ple_deferred = self.target_decoder(
                 target_meta,

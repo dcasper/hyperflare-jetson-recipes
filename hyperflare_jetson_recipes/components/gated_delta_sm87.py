@@ -635,7 +635,14 @@ def gdn_forward(
             op_gdn_conv1d_silu_nonspec_cuda(qkv_mixed, conv_w, conv_state, conv_out_buf, cu_seqlens_q, state_indices)
         else:
             _op_gdn_conv1d_silu(qkv_mixed, conv_w, conv_state, conv_out_buf, cu_seqlens_q, state_indices)
-        if ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128 and qkv_mixed.shape[0] <= 8:
+        if ssm_state.dtype == torch.int8 and head_k_dim == 128 and head_v_dim == 128:
+            from hyperflare_jetson_recipes.components.nvfp4_moe import qwen4_gdn_recurrent_i8_cuda
+            qwen4_gdn_recurrent_i8_cuda(
+                conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
+                cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
+                1.0 / math.sqrt(head_k_dim), float(eps),
+            )
+        elif ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128 and qkv_mixed.shape[0] <= 8:
             op_gdn_recurrent_nonspec_cuda(
                 conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
                 cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
@@ -656,7 +663,15 @@ def gdn_forward(
             _op_gdn_conv1d_silu_spec(
                 qkv_mixed, conv_w, conv_state, conv_out_buf, spec_records.conv_x[slot], cu_seqlens_q, state_indices
             )
-        if ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128:
+        if ssm_state.dtype == torch.int8 and head_k_dim == 128 and head_v_dim == 128:
+            from hyperflare_jetson_recipes.components.nvfp4_moe import qwen4_gdn_spec_chunk_recurrent_i8_cuda
+            qwen4_gdn_spec_chunk_recurrent_i8_cuda(
+                conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, None, gdn_out_buf,
+                spec_records.k_norm, spec_records.delta, spec_records.decay,
+                cu_seqlens_q, state_indices,
+                num_k_heads, num_v_heads, 1.0 / math.sqrt(head_k_dim), float(eps), slot, 0,
+            )
+        elif ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128:
             op_gdn_recurrent_spec_cuda(
                 conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
                 spec_records.k_norm, spec_records.delta, spec_records.decay,
@@ -719,13 +734,12 @@ def gdn_commit_all(
         conv0 = conv_regs[0].offset
         rec0 = rec_regs[0].offset
         stride = (conv_regs[1].offset - conv0) if num_layers > 1 else 0
-        uniform = (
+        uniform_offsets = (
             all(r.dtype == torch.bfloat16 for r in conv_regs)
-            and all(r.dtype == torch.bfloat16 for r in rec_regs)
             and all(conv_regs[s].offset == conv0 + s * stride for s in range(num_layers))
             and all(rec_regs[s].offset == rec0 + s * stride for s in range(num_layers))
         )
-        if uniform:
+        if uniform_offsets and all(r.dtype == torch.bfloat16 for r in rec_regs):
             op_gdn_commit_conv_all_cuda(
                 pool.backing, spec_records.conv_x, state_indices, emitted_counts,
                 conv0, stride, num_layers,
@@ -733,6 +747,18 @@ def gdn_commit_all(
             op_gdn_commit_recurrent_all_cuda(
                 pool.backing, spec_records.k_norm, spec_records.delta, spec_records.decay,
                 state_indices, emitted_counts, rec0, stride, num_layers, num_k_heads, num_v_heads,
+            )
+            return
+        if uniform_offsets and all(r.dtype == torch.int8 for r in rec_regs):
+            from hyperflare_jetson_recipes.components.nvfp4_moe import qwen4_gdn_commit_recurrent_all_i8_cuda
+            op_gdn_commit_conv_all_cuda(
+                pool.backing, spec_records.conv_x, state_indices, emitted_counts,
+                conv0, stride, num_layers,
+            )
+            qwen4_gdn_commit_recurrent_all_i8_cuda(
+                pool.backing, spec_records.k_norm, spec_records.delta, spec_records.decay,
+                state_indices, emitted_counts, rec0, stride, int(pool.layout.row_bytes),
+                num_layers, num_k_heads, num_v_heads,
             )
             return
 
