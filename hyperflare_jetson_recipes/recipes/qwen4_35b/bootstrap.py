@@ -347,9 +347,14 @@ def prepare(
     if core_storage is not None:
         remaining_va = (core_storage.DEVICE_BASE + core_storage.RESERVATION_BYTES) - core_storage._device_cursor
         if remaining_va < 2 * total_memory:
-            usable_va = max(0, remaining_va - (512 << 20))
-            kv_va_budget = min(total_memory, (usable_va * 3) // 4)
-            row_va_budget = min(total_memory, usable_va // 4)
+            if remaining_va <= (1 << 30):
+                usable_va = max(0, remaining_va - (32 << 20))
+                kv_va_budget = min(total_memory, (usable_va * 2) // 3)
+                row_va_budget = min(total_memory, usable_va // 3)
+            else:
+                usable_va = max(0, remaining_va - (512 << 20))
+                kv_va_budget = min(total_memory, (usable_va * 3) // 4)
+                row_va_budget = min(total_memory, usable_va // 4)
 
     spec_shapes = (
         tuple((b, w) for b, w in config.speculative_shapes if (not dflash_enabled) or b == 1)

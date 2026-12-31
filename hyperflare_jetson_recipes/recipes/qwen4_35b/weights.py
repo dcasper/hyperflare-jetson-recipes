@@ -251,6 +251,22 @@ def _pack_f32_to_moe_format(
     return outer
 
 
+def _maybe_hibernate_moe(tensors) -> None:
+    if os.environ.get("FLARE_EXPORT_HIBERNATE_MOE", "0") != "1":
+        return
+    try:
+        from ignition.preparation.persistent import active_core_storage
+    except ImportError:
+        return
+    storage = active_core_storage()
+    if storage is not None and hasattr(storage, "hibernate_persistent_to_disk"):
+        storage.hibernate_persistent_to_disk(tensors)
+
+
+def _moe_align() -> int:
+    return (2 << 20) if os.environ.get("FLARE_EXPORT_HIBERNATE_MOE", "0") == "1" else 256
+
+
 def _stream_pack_moe_experts(
     reader: GGUFStreamReader,
     prefix: str,
@@ -261,7 +277,7 @@ def _stream_pack_moe_experts(
     E, H, I = cfg.num_experts, cfg.hidden, cfg.expert_intermediate
     q_bytes_per_16 = {"nvfp4": 8, "q3": 6, "q2": 4}[quant_mode]
     _trim_host_ram(device)
-    w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device)
+    w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device, alignment=_moe_align())
     w13_s = persistent_empty((E, 2 * I, H // 16), torch.uint8, device)
     w13_outer_cpu = torch.empty((E,), dtype=torch.float32)
 
@@ -289,6 +305,7 @@ def _stream_pack_moe_experts(
             del d_e
         del d_chunk
 
+    _maybe_hibernate_moe((w13_q, w13_s, w2_q, w2_s))
     return (
         w13_q,
         w13_s,
@@ -505,7 +522,7 @@ def _stream_pack_moe_experts_safetensors(
     E, H, I = cfg.num_experts, cfg.hidden, cfg.expert_intermediate
     q_bytes_per_16 = {"nvfp4": 8, "q3": 6, "q2": 4}[quant_mode]
     _trim_host_ram(device)
-    w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device)
+    w13_q = persistent_empty((E, 2 * I, (H // 16) * q_bytes_per_16), torch.uint8, device, alignment=_moe_align())
     w13_s = persistent_empty((E, 2 * I, H // 16), torch.uint8, device)
     w13_outer_cpu = torch.empty((E,), dtype=torch.float32)
 
@@ -555,6 +572,7 @@ def _stream_pack_moe_experts_safetensors(
         w2_outer_cpu[e] = s2d
         del dq, ds
 
+    _maybe_hibernate_moe((w13_q, w13_s, w2_q, w2_s))
     return (
         w13_q,
         w13_s,
