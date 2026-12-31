@@ -22,6 +22,7 @@ from hyperflare_jetson_recipes.components.inkling2_sm87 import bf16_linear
 from hyperflare_jetson_recipes.components.nvfp4_moe import (
     NVFP4MoE,
     NVFP4Workspace,
+    qwen4_bf16_linear_small_m,
     qwen4_gdn_norm_sigmoid_bf16,
     qwen4_hc_combine_bf16,
     qwen4_hc_norm_bf16,
@@ -53,6 +54,19 @@ def _rms_norm_grouped(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
     xf = x.float()
     rrms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return (xf * rrms * weight.float()).to(x.dtype)
+
+
+def _guarded_bf16_linear(
+    x: torch.Tensor, w: torch.Tensor, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if (
+        d_active_m is not None
+        and int(x.shape[0]) <= 8
+        and (int(x.shape[1]) & 7) == 0
+        and int(x.shape[0]) * int(x.shape[1]) * 2 <= 48000
+    ):
+        return qwen4_bf16_linear_small_m(x, w, d_active_m=d_active_m)
+    return bf16_linear(x, w)
 
 
 @dataclass
@@ -274,11 +288,11 @@ class PreparedQwen4Decoder:
         d_active_m: torch.Tensor | None = None,
     ):
         cfg = self.config
-        xn_flat = qwen4_hc_norm_bf16(res_hc, w_norm, cfg.rms_norm_eps)
+        xn_flat = qwen4_hc_norm_bf16(res_hc, w_norm, cfg.rms_norm_eps, d_active_m=d_active_m)
         lo_inj = down_inj(xn_flat, d_active_m=d_active_m)
-        lo, inject = qwen4_hc_silu_split_bf16(lo_inj, cfg.hc_low_rank, cfg.hc_count)
+        lo, inject = qwen4_hc_silu_split_bf16(lo_inj, cfg.hc_low_rank, cfg.hc_count, d_active_m=d_active_m)
         gate = up(lo, d_active_m=d_active_m)
-        mixed = qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count)
+        mixed = qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count, d_active_m=d_active_m)
         return mixed, inject
 
     @staticmethod
@@ -286,8 +300,9 @@ class PreparedQwen4Decoder:
         res_hc: torch.Tensor,
         upstream_taps: torch.Tensor | None,
         local_taps: list[torch.Tensor | None] | None,
+        d_active_m: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        fp8_pkt = qwen4_hc_pack_fp8(res_hc)
+        fp8_pkt = qwen4_hc_pack_fp8(res_hc, d_active_m=d_active_m)
         M = int(fp8_pkt.shape[0])
         parts: list[torch.Tensor] = [fp8_pkt]
         if upstream_taps is not None:
@@ -305,25 +320,29 @@ class PreparedQwen4Decoder:
         hc: int,
         H: int,
         n_in_taps: int,
+        d_active_m: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if n_in_taps <= 0:
-            return qwen4_hc_unpack_fp8(recv_pkt, hc, H), None
+            return qwen4_hc_unpack_fp8(recv_pkt, hc, H, d_active_m=d_active_m), None
         M = int(recv_pkt.shape[0])
-        res_hc = qwen4_hc_unpack_fp8(recv_pkt[:, :fp8_row_bytes].contiguous(), hc, H)
+        res_hc = qwen4_hc_unpack_fp8(recv_pkt[:, :fp8_row_bytes].contiguous(), hc, H, d_active_m=d_active_m)
         taps = recv_pkt[:, fp8_row_bytes:].contiguous().view(torch.bfloat16).reshape(M, n_in_taps * H)
         return res_hc, taps
 
-    def _hc_head_mix(self, res_hc: torch.Tensor) -> torch.Tensor:
+    def _hc_head_mix(self, res_hc: torch.Tensor, d_active_m: torch.Tensor | None = None) -> torch.Tensor:
         w = self.weights
         cfg = self.config
         assert w.hc_head_norm is not None and w.hc_head_down is not None and w.hc_head_up is not None
-        xn_flat = qwen4_hc_norm_bf16(res_hc, w.hc_head_norm, cfg.rms_norm_eps)
-        lo = F.silu(bf16_linear(xn_flat, w.hc_head_down) * (1.0 / float(cfg.hc_count)))
-        gate = bf16_linear(lo, w.hc_head_up)
-        return qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count)
+        xn_flat = qwen4_hc_norm_bf16(res_hc, w.hc_head_norm, cfg.rms_norm_eps, d_active_m=d_active_m)
+        lo = F.silu(_guarded_bf16_linear(xn_flat, w.hc_head_down, d_active_m) * (1.0 / float(cfg.hc_count)))
+        gate = _guarded_bf16_linear(lo, w.hc_head_up, d_active_m)
+        return qwen4_hc_post_mix_bf16(xn_flat, gate, cfg.hc_count, d_active_m=d_active_m)
 
-    def _hc_combine(self, res_hc: torch.Tensor, block_out: torch.Tensor, inject: torch.Tensor) -> torch.Tensor:
-        return qwen4_hc_combine_bf16(res_hc, block_out, inject)
+    def _hc_combine(
+        self, res_hc: torch.Tensor, block_out: torch.Tensor, inject: torch.Tensor,
+        d_active_m: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return qwen4_hc_combine_bf16(res_hc, block_out, inject, d_active_m=d_active_m)
 
     def _apply_ple(
         self,
@@ -425,7 +444,7 @@ class PreparedQwen4Decoder:
             conv_ch = cfg.gdn_conv_channels
             qkv_mixed = qkvz[:, :conv_ch].contiguous()
             z = qkvz[:, conv_ch:].contiguous()
-            ba = bf16_linear(cur, lw.ssm_beta_alpha)
+            ba = _guarded_bf16_linear(cur, lw.ssm_beta_alpha, d_active_m)
             nv = cfg.ssm_num_v_heads
             beta = ba[:, :nv].contiguous()
             alpha = ba[:, nv:].contiguous()
@@ -449,7 +468,7 @@ class PreparedQwen4Decoder:
                 layer_index=lw.index,
                 return_raw_gdn_out=True,
             )
-            gated = qwen4_gdn_norm_sigmoid_bf16(raw_out, z, lw.ssm_norm, cfg.rms_norm_eps)
+            gated = qwen4_gdn_norm_sigmoid_bf16(raw_out, z, lw.ssm_norm, cfg.rms_norm_eps, d_active_m=d_active_m)
             attn_out = pl.ssm_out(gated, d_active_m=d_active_m)
         else:
             assert pl.wqkv_gate is not None and pl.attn_out is not None
@@ -477,23 +496,23 @@ class PreparedQwen4Decoder:
             op_fused_attn_sigmoid_gate_bf16(attended, gate_out, attn_gated)
             attn_out = pl.attn_out(attn_gated, d_active_m=d_active_m)
 
-        res_hc = self._hc_combine(res_hc, attn_out, attn_inj)
+        res_hc = self._hc_combine(res_hc, attn_out, attn_inj, d_active_m=d_active_m)
 
         # 2. MoE + Shared Expert block (fused router + SwiGLU + sh_gate_add!)
         cur, ffn_inj = self._hc_mix(
             res_hc, lw.hc_ffn_norm, pl.hc_ffn_down_inject, pl.hc_ffn_up, d_active_m=d_active_m,
         )
 
-        router_logits = bf16_linear(cur, lw.router_w)
-        topk_w, topk_ids = qwen4_router_topk8_f32(router_logits)
+        router_logits = _guarded_bf16_linear(cur, lw.router_w, d_active_m)
+        topk_w, topk_ids = qwen4_router_topk8_f32(router_logits, d_active_m=d_active_m)
         moe_out = pl.moe(cur, topk_ids, topk_w, d_active_m=d_active_m)
 
         sh_gu = pl.sh_gate_up(cur, d_active_m=d_active_m)
-        sh_inter = qwen4_swiglu_bf16(sh_gu)
+        sh_inter = qwen4_swiglu_bf16(sh_gu, d_active_m=d_active_m)
         sh_out = pl.sh_down(sh_inter, d_active_m=d_active_m)
-        ffn_out = qwen4_sh_gate_add_bf16(cur, lw.sh_gate_inp, sh_out, moe_out)
+        ffn_out = qwen4_sh_gate_add_bf16(cur, lw.sh_gate_inp, sh_out, moe_out, d_active_m=d_active_m)
 
-        return self._hc_combine(res_hc, ffn_out, ffn_inj)
+        return self._hc_combine(res_hc, ffn_out, ffn_inj, d_active_m=d_active_m)
 
     def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         assert self.lm_head is not None
@@ -735,6 +754,7 @@ class PreparedQwen4Decoder:
                     del sub_rec
                     send_pkt = self._pack_hop_pkt(
                         cur_res, None if self.rank == 0 else in_taps_buf, local_tap_buf,
+                        d_active_m=lc_c,
                     )
                     send_dst = (self.rank + 1) % W
                     d_send_m = lc_c
@@ -764,6 +784,7 @@ class PreparedQwen4Decoder:
                 if recv_pkt is not None:
                     unpacked_hc, unpacked_taps = self._unpack_hop_pkt(
                         recv_pkt, fp8_row_bytes, hc, H, self.in_taps,
+                        d_active_m=d_recv_m,
                     )
                     del recv_pkt
                     if self.rank == 0:
@@ -820,8 +841,9 @@ class PreparedQwen4Decoder:
             assert self.lm_head is not None
             if return_all_hc:
                 assert all(c is not None for c in finished_hc)
-                all_hc = torch.cat([c.reshape(M_c, hc * H) for c in finished_hc], dim=0).contiguous()  # type: ignore[union-attr]
-                final_h = torch.cat([self._hc_head_mix(c) for c in finished_hc], dim=0)  # type: ignore[arg-type]
+                cat_hc = torch.cat(finished_hc, dim=0)  # type: ignore[arg-type]
+                all_hc = cat_hc.reshape(T, hc * H).contiguous()
+                final_h = self._hc_head_mix(cat_hc)
                 finished_hc.clear()
             else:
                 assert all(h is not None for h in finished_h)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 import torch
 import torch.nn.functional as F
 
@@ -418,6 +419,7 @@ class PreparedQwen4MTPRound:
         self.gdn_layers = rank_gdn_layers(self.config, 0, weights.world_size, mtp=True)
         cfg = self.config
 
+        self.use_early_reject = (os.environ.get("QWEN4_MTP_EARLY_REJECT", "0") == "1" and batch == 1 and width in (4, 6, 8) and weights.world_size == 3)
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,
             tokens=batch * width,
@@ -651,13 +653,57 @@ class PreparedQwen4MTPRound:
             if (w > 1 and self.gdn_layers)
             else None
         )
-        sample_hidden, logits, all_hc, ple_deferred = self.target_decoder(
-            target_meta, spec_records=spec_records, return_all_hc=True, defer_ple_commit=(w > 1),
-        )
-        assert sample_hidden is not None and logits is not None and all_hc is not None
+        if self.use_early_reject:
+            logits_bw = torch.zeros((b, w, cfg.vocab_size), dtype=torch.bfloat16, device=device)
+            n_chunks = w // 2
+            one_i32 = torch.ones((1,), dtype=torch.int32, device=device)
+            two_i32 = torch.full((1,), 2, dtype=torch.int32, device=device)
+            zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
+            params0 = req.parameters[safe][0]
+            can_fast_er = (
+                (params0[0] <= 0.0)
+                & (params0[3] == 1.0)
+                & (params0[4] == 0.0)
+                & (params0[5] == 0.0)
+                & (req.grammar_enabled[safe][0] == 0)
+            )
+
+            def _verify_chunk_fn(ci: int, chunk_hc: torch.Tensor, alive_i32: torch.Tensor) -> torch.Tensor:
+                chunk_live = (alive_i32 > 0) & (t_lengths[:1] > (2 * ci))
+                m_guard = torch.where(chunk_live, two_i32, zero_i32)
+                chunk_h = self.target_decoder._hc_head_mix(chunk_hc, d_active_m=m_guard)
+                c_logits = self.target_decoder.lm_head(chunk_h.contiguous(), d_active_m=m_guard)
+                c_logits = torch.where(chunk_live[:, None], c_logits, 0)
+                logits_bw[:, 2 * ci : 2 * ci + 2, :].copy_(c_logits.view(1, 2, cfg.vocab_size))
+
+                if ci == n_chunks - 1:
+                    return alive_i32
+                d0 = drafts[0, 2 * ci]
+                d1 = drafts[0, 2 * ci + 1]
+                arg0 = c_logits[0].argmax()
+                arg1 = c_logits[1].argmax()
+                ok0 = (~can_fast_er) | (~valid_draft[0, 2 * ci]) | (arg0 == d0)
+                ok1 = (~can_fast_er) | (~valid_draft[0, 2 * ci + 1]) | (arg1 == d1)
+                has_more = (t_lengths[0] > (2 * ci + 2))
+                still_alive = (alive_i32[0] > 0) & ok0 & ok1 & has_more
+                return torch.where(still_alive, one_i32, zero_i32)
+
+            sample_hidden, _, all_hc, ple_deferred = self.target_decoder(
+                target_meta,
+                spec_records=spec_records,
+                return_all_hc=True,
+                defer_ple_commit=(w > 1),
+                verify_chunk_fn=_verify_chunk_fn,
+            )
+            assert sample_hidden is not None and all_hc is not None
+        else:
+            sample_hidden, logits, all_hc, ple_deferred = self.target_decoder(
+                target_meta, spec_records=spec_records, return_all_hc=True, defer_ple_commit=(w > 1),
+            )
+            assert sample_hidden is not None and logits is not None and all_hc is not None
+            logits_bw = logits.view(b, w, cfg.vocab_size)
 
         scratch = self._sampling_scratch(device, ("target", "verify"))
-        logits_bw = logits.view(b, w, cfg.vocab_size)
         self.target_dist.run(scratch["target"], logits_bw, candidates=drafts)
         acceptance = self.verify.run(
             scratch["verify"], probabilities, scratch["target"]["probabilities"],
@@ -768,6 +814,7 @@ class PreparedQwen4PeerMTPRound:
         self.width = width
         self.device = device
         self.gdn_layers = rank_gdn_layers(self.config, weights.rank, weights.world_size, mtp=True)
+        self.use_early_reject = (os.environ.get("QWEN4_MTP_EARLY_REJECT", "0") == "1" and batch == 1 and width in (4, 6, 8) and weights.world_size == 3)
 
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,
@@ -857,7 +904,12 @@ class PreparedQwen4PeerMTPRound:
             if (w > 1 and self.gdn_layers)
             else None
         )
-        self.target_decoder(target_meta, spec_records=spec_records, return_all_hc=True)
+        self.target_decoder(
+            target_meta,
+            spec_records=spec_records,
+            return_all_hc=True,
+            early_reject_peer=self.use_early_reject,
+        )
 
         ctrl = torch.empty((4 * b,), dtype=torch.int32, device=device)
         self.bridge.broadcast_from_root(None, ctrl)

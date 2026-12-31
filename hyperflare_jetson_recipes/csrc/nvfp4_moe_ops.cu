@@ -159,28 +159,53 @@ __device__ __forceinline__ float fp8_e4m3_to_f32_fast(uint8_t s) {
     return (exp == 0u) ? (__uint_as_float(0x3B000000u) * (float)man) : __uint_as_float(f32);
 }
 
+// Branchless single-cycle PTX prmt.b32 FP4 (E2M1) x 2 -> FP16x2 register unpack (0 SMEM, 0 shfl!).
+__device__ __forceinline__ __half2 fp4_byte_to_half2_prmt(uint32_t b) {
+    constexpr uint32_t T0 = 0x3E3C3800u; // {0.0, 0.5, 1.0, 1.5} FP16 high bytes
+    constexpr uint32_t T1 = 0x46444240u; // {2.0, 3.0, 4.0, 6.0} FP16 high bytes
+    const uint32_t sel = ((b & 0x07u) << 4) | ((b & 0x70u) << 8);
+    uint32_t mag;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(mag) : "r"(T0), "r"(T1), "r"(sel));
+    const uint32_t sgn = ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
+    const uint32_t pk = mag | sgn;
+    return *reinterpret_cast<const __half2 *>(&pk);
+}
+
+__device__ __forceinline__ float dot16_prmt_lds128(uint32_t u0, uint32_t u1, const uint4 * __restrict__ x_v2) {
+    const uint4 v0 = x_v2[0];
+    const uint4 v1 = x_v2[1];
+    const __half2 * x0 = reinterpret_cast<const __half2 *>(&v0);
+    const __half2 * x1 = reinterpret_cast<const __half2 *>(&v1);
+    __half2 h0 = __hmul2(fp4_byte_to_half2_prmt(u0),       x0[0]);
+    __half2 h1 = __hmul2(fp4_byte_to_half2_prmt(u0 >> 8),  x0[1]);
+    h0 = __hfma2(fp4_byte_to_half2_prmt(u0 >> 16), x0[2], h0);
+    h1 = __hfma2(fp4_byte_to_half2_prmt(u0 >> 24), x0[3], h1);
+    h0 = __hfma2(fp4_byte_to_half2_prmt(u1),       x1[0], h0);
+    h1 = __hfma2(fp4_byte_to_half2_prmt(u1 >> 8),  x1[1], h1);
+    h0 = __hfma2(fp4_byte_to_half2_prmt(u1 >> 16), x1[2], h0);
+    h1 = __hfma2(fp4_byte_to_half2_prmt(u1 >> 24), x1[3], h1);
+    h0 = __hadd2(h0, h1);
+    float2 f2 = __half22float2(h0);
+    return f2.x + f2.y;
+}
+
 template <int MODE>
 __device__ __forceinline__ void unpack16_reg_fp16(
     const uint8_t * __restrict__ blk_ptr,
     uint32_t shfl_fp4_u16,
     __half2 wv[8]
 ) {
+    (void)shfl_fp4_u16;
     if constexpr (MODE == 0) {
         const uint2 w = *reinterpret_cast<const uint2 *>(blk_ptr);
-        auto pair_from_byte = [&](uint32_t b) -> __half2 {
-            uint32_t lo = __shfl_sync(0xFFFFFFFFu, shfl_fp4_u16, b & 0xFu, 16);
-            uint32_t hi = __shfl_sync(0xFFFFFFFFu, shfl_fp4_u16, (b >> 4) & 0xFu, 16);
-            uint32_t pk = lo | (hi << 16);
-            return *reinterpret_cast<const __half2 *>(&pk);
-        };
-        wv[0] = pair_from_byte( w.x        & 0xFFu);
-        wv[1] = pair_from_byte((w.x >>  8) & 0xFFu);
-        wv[2] = pair_from_byte((w.x >> 16) & 0xFFu);
-        wv[3] = pair_from_byte((w.x >> 24)        );
-        wv[4] = pair_from_byte( w.y        & 0xFFu);
-        wv[5] = pair_from_byte((w.y >>  8) & 0xFFu);
-        wv[6] = pair_from_byte((w.y >> 16) & 0xFFu);
-        wv[7] = pair_from_byte((w.y >> 24)        );
+        wv[0] = fp4_byte_to_half2_prmt(w.x);
+        wv[1] = fp4_byte_to_half2_prmt(w.x >> 8);
+        wv[2] = fp4_byte_to_half2_prmt(w.x >> 16);
+        wv[3] = fp4_byte_to_half2_prmt(w.x >> 24);
+        wv[4] = fp4_byte_to_half2_prmt(w.y);
+        wv[5] = fp4_byte_to_half2_prmt(w.y >> 8);
+        wv[6] = fp4_byte_to_half2_prmt(w.y >> 16);
+        wv[7] = fp4_byte_to_half2_prmt(w.y >> 24);
     } else if constexpr (MODE == 1) {
         const uint16_t * p16 = reinterpret_cast<const uint16_t *>(blk_ptr);
         uint32_t lo = (uint32_t)p16[0] | ((uint32_t)p16[1] << 16);
@@ -243,25 +268,16 @@ __device__ __forceinline__ float dot16_lut_fp16(
     const __half2 * __restrict__ smem_w_lut,
     const float * __restrict__ smem_fp8
 ) {
-    __half2 hacc = __floats2half2_rn(0.0f, 0.0f);
+    (void)smem_w_lut;
+    (void)smem_fp8;
     if constexpr (MODE == 0) {
-        // NVFP4: 8 bytes (uint2) -> 8 byte lookups into 256-entry smem_w_lut
         const uint2 w = *reinterpret_cast<const uint2 *>(blk_ptr);
-        hacc = __hfma2(smem_w_lut[ w.x        & 0xFFu], x8[0], hacc);
-        hacc = __hfma2(smem_w_lut[(w.x >>  8) & 0xFFu], x8[1], hacc);
-        hacc = __hfma2(smem_w_lut[(w.x >> 16) & 0xFFu], x8[2], hacc);
-        hacc = __hfma2(smem_w_lut[(w.x >> 24)        ], x8[3], hacc);
-        hacc = __hfma2(smem_w_lut[ w.y        & 0xFFu], x8[4], hacc);
-        hacc = __hfma2(smem_w_lut[(w.y >>  8) & 0xFFu], x8[5], hacc);
-        hacc = __hfma2(smem_w_lut[(w.y >> 16) & 0xFFu], x8[6], hacc);
-        hacc = __hfma2(smem_w_lut[(w.y >> 24)        ], x8[7], hacc);
+        return dot16_prmt_lds128(w.x, w.y, reinterpret_cast<const uint4 *>(x8)) * fp8_e4m3_to_f32_fast(scale_u8);
     } else {
         __half2 wv[8];
         unpack16_reg_fp16<MODE>(blk_ptr, 0u, wv);
         return dot_wv_lds128(wv, reinterpret_cast<const uint4 *>(x8)) * fp8_e4m3_to_f32_fast(scale_u8);
     }
-    float2 f2 = __half22float2(hacc);
-    return (f2.x + f2.y) * smem_fp8[scale_u8];
 }
 
 // Stage 1 w13 decode: Block = 256 threads = 16 half-warps (16 lanes per (gate, up) pair!)
@@ -426,35 +442,15 @@ template <int MODE>
 __device__ __forceinline__ float dot32_reg_fp16(
     const uint8_t * __restrict__ pair_ptr,
     uint16_t scales_u16,
-    const uint4 * __restrict__ x_v4,
-    const __half2 * __restrict__ smem_lut,
-    const float * __restrict__ smem_fp8
+    const uint4 * __restrict__ x_v4
 ) {
-    const float s0 = smem_fp8[scales_u16 & 0xFFu];
-    const float s1 = smem_fp8[scales_u16 >> 8];
+    const float s0 = fp8_e4m3_to_f32_fast((uint8_t)(scales_u16 & 0xFFu));
+    const float s1 = fp8_e4m3_to_f32_fast((uint8_t)(scales_u16 >> 8));
     if constexpr (MODE == 0) {
-        const __half2 * x0 = reinterpret_cast<const __half2 *>(x_v4);
-        const __half2 * x1 = reinterpret_cast<const __half2 *>(x_v4 + 2);
         const uint4 w = *reinterpret_cast<const uint4 *>(pair_ptr);
-        __half2 h0 = __hmul2(smem_lut[ w.x        & 0xFFu], x0[0]);
-        h0 = __hfma2(smem_lut[(w.x >>  8) & 0xFFu], x0[1], h0);
-        h0 = __hfma2(smem_lut[(w.x >> 16) & 0xFFu], x0[2], h0);
-        h0 = __hfma2(smem_lut[(w.x >> 24)        ], x0[3], h0);
-        h0 = __hfma2(smem_lut[ w.y        & 0xFFu], x0[4], h0);
-        h0 = __hfma2(smem_lut[(w.y >>  8) & 0xFFu], x0[5], h0);
-        h0 = __hfma2(smem_lut[(w.y >> 16) & 0xFFu], x0[6], h0);
-        h0 = __hfma2(smem_lut[(w.y >> 24)        ], x0[7], h0);
-        __half2 h1 = __hmul2(smem_lut[ w.z        & 0xFFu], x1[0]);
-        h1 = __hfma2(smem_lut[(w.z >>  8) & 0xFFu], x1[1], h1);
-        h1 = __hfma2(smem_lut[(w.z >> 16) & 0xFFu], x1[2], h1);
-        h1 = __hfma2(smem_lut[(w.z >> 24)        ], x1[3], h1);
-        h1 = __hfma2(smem_lut[ w.w        & 0xFFu], x1[4], h1);
-        h1 = __hfma2(smem_lut[(w.w >>  8) & 0xFFu], x1[5], h1);
-        h1 = __hfma2(smem_lut[(w.w >> 16) & 0xFFu], x1[6], h1);
-        h1 = __hfma2(smem_lut[(w.w >> 24)        ], x1[7], h1);
-        float2 f0 = __half22float2(h0);
-        float2 f1 = __half22float2(h1);
-        return fmaf(f0.x + f0.y, s0, (f1.x + f1.y) * s1);
+        const float d0 = dot16_prmt_lds128(w.x, w.y, x_v4);
+        const float d1 = dot16_prmt_lds128(w.z, w.w, x_v4 + 2);
+        return fmaf(d0, s0, d1 * s1);
     } else if constexpr (MODE == 1) {
         // Q3_B16: 3x LDG.E.32 (12 bytes = 32 weights) + zero-bank-conflict ALU 0x6400 unpack!
         const uint32_t * p32 = reinterpret_cast<const uint32_t *>(pair_ptr);
@@ -535,8 +531,6 @@ __global__ void moe_w13_decode_v6_kernel(
 ) {
     extern __shared__ uint8_t smem_raw[];
     __half2 * smem_x2  = reinterpret_cast<__half2 *>(smem_raw);                 // H*2 bytes
-    __half2 * smem_lut = reinterpret_cast<__half2 *>(smem_raw + H * 2);         // 1024B
-    float   * smem_fp8 = reinterpret_cast<float   *>(smem_raw + H * 2 + 1024);  // 1024B
 
     const int slot = blockIdx.y;
     const int tok  = slot / topk;
@@ -547,11 +541,6 @@ __global__ void moe_w13_decode_v6_kernel(
     const int qw_id   = threadIdx.x >> 3; // 0..31 (32 rows/CTA!)
     const int qw_lane = threadIdx.x & 7;  // 0..7
     const int r       = blockIdx.x * 32 + qw_id;
-
-    init_smem_fp8_lut(smem_fp8);
-    if constexpr (MODE == 0)      init_smem_fp4x2_half2_lut(smem_lut);
-    else if constexpr (MODE == 1) init_smem_q3x2_half2_lut(smem_lut);
-    else                          init_smem_q2x2_half2_lut(smem_lut);
 
     const int n_vec = H >> 3;
     const uint4 * x_row_v = reinterpret_cast<const uint4 *>(x + (int64_t)tok * H);
@@ -582,10 +571,11 @@ __global__ void moe_w13_decode_v6_kernel(
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
+    #pragma unroll 4
     for (int bp = qw_lane; bp < n_pair; bp += 8) {
         const uint4 * x_v4 = smem_x4 + (bp << 2);
-        acc_g += dot32_reg_fp16<MODE>(wg_row + bp * PAIR_BYTES, sg_row[bp], x_v4, smem_lut, smem_fp8);
-        acc_u += dot32_reg_fp16<MODE>(wu_row + bp * PAIR_BYTES, su_row[bp], x_v4, smem_lut, smem_fp8);
+        acc_g += dot32_reg_fp16<MODE>(wg_row + bp * PAIR_BYTES, sg_row[bp], x_v4);
+        acc_u += dot32_reg_fp16<MODE>(wu_row + bp * PAIR_BYTES, su_row[bp], x_v4);
     }
     acc_g = subwarp_reduce_sum<8>(acc_g);
     acc_u = subwarp_reduce_sum<8>(acc_u);
@@ -611,19 +601,12 @@ __global__ void moe_w2_decode_v6_kernel(
 ) {
     extern __shared__ uint8_t smem_raw[];
     __half2 * smem_x2  = reinterpret_cast<__half2 *>(smem_raw);                         // topk * I * 2 bytes
-    __half2 * smem_lut = reinterpret_cast<__half2 *>(smem_raw + topk * I * 2);          // 1024B
-    float   * smem_fp8 = reinterpret_cast<float   *>(smem_raw + topk * I * 2 + 1024);   // 1024B
-    int32_t * smem_e   = reinterpret_cast<int32_t *>(smem_raw + topk * I * 2 + 2048);   // 64B (max 16)
-    float   * smem_wt  = reinterpret_cast<float   *>(smem_raw + topk * I * 2 + 2112);   // 64B
+    int32_t * smem_e   = reinterpret_cast<int32_t *>(smem_raw + topk * I * 2);          // 64B (max 16)
+    float   * smem_wt  = reinterpret_cast<float   *>(smem_raw + topk * I * 2 + 64);     // 64B
 
     const int tok = blockIdx.y;
     if (d_active_m != nullptr && tok >= *d_active_m) return;
     if (tok >= M) return;
-
-    init_smem_fp8_lut(smem_fp8);
-    if constexpr (MODE == 0)      init_smem_fp4x2_half2_lut(smem_lut);
-    else if constexpr (MODE == 1) init_smem_q3x2_half2_lut(smem_lut);
-    else                          init_smem_q2x2_half2_lut(smem_lut);
     if (threadIdx.x < topk) {
         const int e = topk_ids[tok * topk + threadIdx.x];
         smem_e[threadIdx.x] = e;
@@ -665,8 +648,9 @@ __global__ void moe_w2_decode_v6_kernel(
         const uint4    * x4_ki = smem_x4_base + ki * x4_stride;
 
         float acc = 0.0f;
+        #pragma unroll 2
         for (int bp = qw_lane; bp < n_pair; bp += 8) {
-            acc += dot32_reg_fp16<MODE>(w_row + bp * PAIR_BYTES, s_row[bp], x4_ki + (bp << 2), smem_lut, smem_fp8);
+            acc += dot32_reg_fp16<MODE>(w_row + bp * PAIR_BYTES, s_row[bp], x4_ki + (bp << 2));
         }
         acc = subwarp_reduce_sum<8>(acc);
         if (qw_lane == 0) {
@@ -687,10 +671,13 @@ __global__ void qwen4_hc_norm_kernel(
     const __nv_bfloat16 * __restrict__ res_hc, // [T, hc, H]
     const __nv_bfloat16 * __restrict__ w_norm, // [hc, H]
     __nv_bfloat16 * __restrict__ out,          // [T, hc*H]
+    const int32_t * __restrict__ d_active_m,
     int T, int hc, int H, float eps
 ) {
     // 1 CTA per (t, c) pair, 256 threads
     const int tc = blockIdx.x;
+    const int t = tc / hc;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int c = tc % hc;
     const __nv_bfloat16 * xr = res_hc + (int64_t)tc * H;
     const __nv_bfloat16 * wr = w_norm + (int64_t)c * H;
@@ -725,9 +712,11 @@ __global__ void qwen4_hc_silu_split_kernel(
     const __nv_bfloat16 * __restrict__ lo_inj, // [T, lr + hc]
     __nv_bfloat16 * __restrict__ lo_out,       // [T, lr]
     __nv_bfloat16 * __restrict__ inj_out,      // [T, hc]
+    const int32_t * __restrict__ d_active_m,
     int T, int lr, int hc, float inv_hc
 ) {
     const int t = blockIdx.x;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int stride = lr + hc;
     const __nv_bfloat16 * src = lo_inj + (int64_t)t * stride;
     for (int i = threadIdx.x; i < stride; i += blockDim.x) {
@@ -744,9 +733,11 @@ __global__ void qwen4_hc_post_mix_kernel(
     const __nv_bfloat16 * __restrict__ xn_flat, // [T, hc*H]
     const __nv_bfloat16 * __restrict__ gate,    // [T, hc*H]
     __nv_bfloat16 * __restrict__ out,           // [T, H]
+    const int32_t * __restrict__ d_active_m,
     int T, int hc, int H
 ) {
     const int t = blockIdx.y;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= H) return;
     const int64_t base = (int64_t)t * hc * H + idx;
@@ -765,9 +756,11 @@ __global__ void qwen4_hc_combine_kernel(
     const __nv_bfloat16 * __restrict__ blk,    // [T, H]
     const __nv_bfloat16 * __restrict__ inj,    // [T, hc]
     __nv_bfloat16 * __restrict__ out_hc,       // [T, hc, H]
+    const int32_t * __restrict__ d_active_m,
     int T, int hc, int H
 ) {
     const int t = blockIdx.y;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= H) return;
     const float b = __bfloat162float(blk[(int64_t)t * H + idx]);
@@ -784,10 +777,12 @@ __global__ void qwen4_router_topk8_kernel(
     const __nv_bfloat16 * __restrict__ logits, // [T, E] (E <= 256)
     float * __restrict__ topk_w,               // [T, 8]
     int32_t * __restrict__ topk_ids,           // [T, 8]
+    const int32_t * __restrict__ d_active_m,
     int T, int E
 ) {
     const int t = blockIdx.x;
     const int lane = threadIdx.x; // 0..31
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     if (t >= T) return;
     const __nv_bfloat16 * row = logits + (int64_t)t * E;
 
@@ -862,9 +857,11 @@ __global__ void qwen4_router_topk8_kernel(
 __global__ void qwen4_swiglu_kernel(
     const __nv_bfloat16 * __restrict__ sh_gu, // [T, 2*I]
     __nv_bfloat16 * __restrict__ out,         // [T, I]
+    const int32_t * __restrict__ d_active_m,
     int T, int I
 ) {
     const int t = blockIdx.y;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= I) return;
     const __nv_bfloat16 * row = sh_gu + (int64_t)t * (2 * I);
@@ -879,9 +876,11 @@ __global__ void qwen4_sh_gate_add_kernel(
     const __nv_bfloat16 * __restrict__ sh_out,      // [T, H]
     const __nv_bfloat16 * __restrict__ moe_out,     // [T, H]
     __nv_bfloat16 * __restrict__ ffn_out,           // [T, H]
+    const int32_t * __restrict__ d_active_m,
     int T, int H
 ) {
     const int t = blockIdx.x;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const __nv_bfloat16 * cr = cur + (int64_t)t * H;
     const __nv_bfloat16 * sr = sh_out + (int64_t)t * H;
     const __nv_bfloat16 * mr = moe_out + (int64_t)t * H;
@@ -2721,29 +2720,18 @@ void launch_decode_v3(
     const int32_t * active_ptr = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
-    if ((H & 31) == 0 && (I & 31) == 0 && topk <= 16 && (topk * I * 2 + 2304) <= 48000) {
-        if constexpr (MODE == 0) {
-            dim3 g1((I + 15) / 16, M * topk);
-            moe_w13_decode_v3_kernel<0><<<g1, 256, H * 2 + 2048, stream>>>(
-                reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
-                w13_q.data_ptr<uint8_t>(), w13_s.data_ptr<uint8_t>(), w13_outer.data_ptr<float>(),
-                topk_ids.data_ptr<int32_t>(),
-                reinterpret_cast<__nv_bfloat16 *>(inter_buf.data_ptr()),
-                active_ptr, M, topk, H, I, (float)gate_softcap, (float)up_softcap
-            );
-        } else {
-            dim3 g1((I + 31) / 32, M * topk);
-            moe_w13_decode_v6_kernel<MODE><<<g1, 256, H * 2 + 2048, stream>>>(
-                reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
-                w13_q.data_ptr<uint8_t>(), w13_s.data_ptr<uint8_t>(), w13_outer.data_ptr<float>(),
-                topk_ids.data_ptr<int32_t>(),
-                reinterpret_cast<__nv_bfloat16 *>(inter_buf.data_ptr()),
-                active_ptr, M, topk, H, I, (float)gate_softcap, (float)up_softcap
-            );
-        }
+    if ((H & 31) == 0 && (I & 31) == 0 && topk <= 16 && (topk * I * 2 + 256) <= 48000) {
+        dim3 g1((I + 31) / 32, M * topk);
+        moe_w13_decode_v6_kernel<MODE><<<g1, 256, H * 2, stream>>>(
+            reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()),
+            w13_q.data_ptr<uint8_t>(), w13_s.data_ptr<uint8_t>(), w13_outer.data_ptr<float>(),
+            topk_ids.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16 *>(inter_buf.data_ptr()),
+            active_ptr, M, topk, H, I, (float)gate_softcap, (float)up_softcap
+        );
 
         dim3 g2((H + 31) / 32, M);
-        moe_w2_decode_v6_kernel<MODE><<<g2, 256, topk * I * 2 + 2176, stream>>>(
+        moe_w2_decode_v6_kernel<MODE><<<g2, 256, topk * I * 2 + 128, stream>>>(
             reinterpret_cast<const __nv_bfloat16 *>(inter_buf.data_ptr()),
             w2_q.data_ptr<uint8_t>(), w2_s.data_ptr<uint8_t>(), w2_outer.data_ptr<float>(),
             topk_ids.data_ptr<int32_t>(), topk_weights.data_ptr<float>(),
@@ -3007,9 +2995,11 @@ void nvfp4_to_q2_b16(torch::Tensor src_q, torch::Tensor src_s, torch::Tensor dst
 __global__ void qwen4_hc_pack_fp8_kernel(
     const __nv_bfloat16* __restrict__ res_hc,  // [T, hc, H]
     uint8_t* __restrict__ pkt,                 // [T, hc*H + hc*4] (8208 B/row for hc=4, H=2048)
+    const int32_t * __restrict__ d_active_m,
     int T, int hc, int H
 ) {
     const int t = blockIdx.x;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
     const __nv_bfloat16* src = res_hc + ((int64_t)t * hc + s) * H;
@@ -3052,9 +3042,11 @@ __global__ void qwen4_hc_pack_fp8_kernel(
 __global__ void qwen4_hc_unpack_fp8_kernel(
     const uint8_t* __restrict__ pkt,           // [T, hc*H + hc*4]
     __nv_bfloat16* __restrict__ out,           // [T, hc, H]
+    const int32_t * __restrict__ d_active_m,
     int T, int hc, int H
 ) {
     const int t = blockIdx.x;
+    if (d_active_m != nullptr && t >= *d_active_m) return;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
     const int64_t stride = ((int64_t)hc * H + (int64_t)hc * 4 + 15) & ~int64_t(15);
@@ -3071,70 +3063,76 @@ __global__ void qwen4_hc_unpack_fp8_kernel(
 
 } // namespace
 
-torch::Tensor qwen4_hc_pack_fp8(torch::Tensor res_hc) {
+torch::Tensor qwen4_hc_pack_fp8(torch::Tensor res_hc, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)res_hc.size(0), hc = (int)res_hc.size(1), H = (int)res_hc.size(2);
     const int64_t stride = ((int64_t)hc * H + (int64_t)hc * 4 + 15) & ~int64_t(15);
     auto pkt = torch::empty({T, stride}, res_hc.options().dtype(torch::kUInt8));
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 g(T, hc);
     qwen4_hc_pack_fp8_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(res_hc.data_ptr()),
-        pkt.data_ptr<uint8_t>(), T, hc, H);
+        pkt.data_ptr<uint8_t>(), ap, T, hc, H);
     return pkt;
 }
 
-torch::Tensor qwen4_hc_unpack_fp8(torch::Tensor pkt, int64_t hc, int64_t H) {
+torch::Tensor qwen4_hc_unpack_fp8(torch::Tensor pkt, int64_t hc, int64_t H, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)pkt.size(0);
     auto out = torch::empty({T, hc, H}, pkt.options().dtype(torch::kBFloat16));
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 g(T, (int)hc);
     qwen4_hc_unpack_fp8_kernel<<<g, 256, 0, stream>>>(
         pkt.data_ptr<uint8_t>(),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), T, (int)hc, (int)H);
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), ap, T, (int)hc, (int)H);
     return out;
 }
 
-torch::Tensor qwen4_hc_norm_bf16(torch::Tensor res_hc, torch::Tensor w_norm, double eps) {
+torch::Tensor qwen4_hc_norm_bf16(torch::Tensor res_hc, torch::Tensor w_norm, double eps, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)res_hc.size(0), hc = (int)res_hc.size(1), H = (int)res_hc.size(2);
     auto out = torch::empty({T, hc * H}, res_hc.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     qwen4_hc_norm_kernel<<<T * hc, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(res_hc.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(w_norm.data_ptr()),
         reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
-        T, hc, H, (float)eps);
+        ap, T, hc, H, (float)eps);
     return out;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_silu_split_bf16(torch::Tensor lo_inj, int64_t lr, int64_t hc) {
+std::tuple<torch::Tensor, torch::Tensor> qwen4_hc_silu_split_bf16(torch::Tensor lo_inj, int64_t lr, int64_t hc, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)lo_inj.size(0);
     auto lo = torch::empty({T, lr}, lo_inj.options());
     auto inj = torch::empty({T, hc}, lo_inj.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     qwen4_hc_silu_split_kernel<<<T, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(lo_inj.data_ptr()),
         reinterpret_cast<__nv_bfloat16 *>(lo.data_ptr()),
         reinterpret_cast<__nv_bfloat16 *>(inj.data_ptr()),
-        T, (int)lr, (int)hc, 1.0f / (float)hc);
+        ap, T, (int)lr, (int)hc, 1.0f / (float)hc);
     return {lo, inj};
 }
 
-torch::Tensor qwen4_hc_post_mix_bf16(torch::Tensor xn_flat, torch::Tensor gate, int64_t hc) {
+torch::Tensor qwen4_hc_post_mix_bf16(torch::Tensor xn_flat, torch::Tensor gate, int64_t hc, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)xn_flat.size(0), H = (int)(xn_flat.size(1) / hc);
     auto out = torch::empty({T, H}, xn_flat.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 g((H + 255) / 256, T);
     qwen4_hc_post_mix_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(xn_flat.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(gate.data_ptr()),
         reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
-        T, (int)hc, H);
+        ap, T, (int)hc, H);
     return out;
 }
 
-torch::Tensor qwen4_hc_combine_bf16(torch::Tensor res_hc, torch::Tensor blk, torch::Tensor inj) {
+torch::Tensor qwen4_hc_combine_bf16(torch::Tensor res_hc, torch::Tensor blk, torch::Tensor inj, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)res_hc.size(0), hc = (int)res_hc.size(1), H = (int)res_hc.size(2);
     auto out = torch::empty_like(res_hc);
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 g((H + 255) / 256, T);
     qwen4_hc_combine_kernel<<<g, 256, 0, stream>>>(
@@ -3142,42 +3140,45 @@ torch::Tensor qwen4_hc_combine_bf16(torch::Tensor res_hc, torch::Tensor blk, tor
         reinterpret_cast<const __nv_bfloat16 *>(blk.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(inj.data_ptr()),
         reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
-        T, hc, H);
+        ap, T, hc, H);
     return out;
 }
 
-std::tuple<torch::Tensor, torch::Tensor> qwen4_router_topk8_f32(torch::Tensor logits) {
+std::tuple<torch::Tensor, torch::Tensor> qwen4_router_topk8_f32(torch::Tensor logits, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)logits.size(0), E = (int)logits.size(1);
     auto w = torch::empty({T, 8}, logits.options().dtype(torch::kFloat32));
     auto ids = torch::empty({T, 8}, logits.options().dtype(torch::kInt32));
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     qwen4_router_topk8_kernel<<<T, 32, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(logits.data_ptr()),
-        w.data_ptr<float>(), ids.data_ptr<int32_t>(), T, E);
+        w.data_ptr<float>(), ids.data_ptr<int32_t>(), ap, T, E);
     return {w, ids};
 }
 
-torch::Tensor qwen4_swiglu_bf16(torch::Tensor sh_gu) {
+torch::Tensor qwen4_swiglu_bf16(torch::Tensor sh_gu, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)sh_gu.size(0), I = (int)(sh_gu.size(1) / 2);
     auto out = torch::empty({T, I}, sh_gu.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     dim3 g((I + 255) / 256, T);
     qwen4_swiglu_kernel<<<g, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(sh_gu.data_ptr()),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), T, I);
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), ap, T, I);
     return out;
 }
 
-torch::Tensor qwen4_sh_gate_add_bf16(torch::Tensor cur, torch::Tensor sh_gate_inp, torch::Tensor sh_out, torch::Tensor moe_out) {
+torch::Tensor qwen4_sh_gate_add_bf16(torch::Tensor cur, torch::Tensor sh_gate_inp, torch::Tensor sh_out, torch::Tensor moe_out, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)cur.size(0), H = (int)cur.size(1);
     auto out = torch::empty_like(moe_out);
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     qwen4_sh_gate_add_kernel<<<T, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16 *>(cur.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(sh_gate_inp.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(sh_out.data_ptr()),
         reinterpret_cast<const __nv_bfloat16 *>(moe_out.data_ptr()),
-        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), T, H);
+        reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), ap, T, H);
     return out;
 }
 
@@ -3186,10 +3187,12 @@ __global__ void qwen4_gdn_norm_sigmoid_kernel(
     const __nv_bfloat16 * __restrict__ z,        // [T, nv * D]
     const float * __restrict__ w_norm,           // [D] f32
     __nv_bfloat16 * __restrict__ out,            // [T, nv * D]
-    int total_rows, int D, float eps
+    const int32_t * __restrict__ d_active_m,
+    int total_rows, int nv, int D, float eps
 ) {
     const int row = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
     if (row >= total_rows) return;
+    if (d_active_m != nullptr && (row / nv) >= *d_active_m) return;
     const int lane = threadIdx.x & 31;
     const __nv_bfloat16 * xr = raw_out + (int64_t)row * D;
     const __nv_bfloat16 * zr = z + (int64_t)row * D;
@@ -3213,12 +3216,13 @@ __global__ void qwen4_gdn_norm_sigmoid_kernel(
     }
 }
 
-torch::Tensor qwen4_gdn_norm_sigmoid_bf16(torch::Tensor raw_out, torch::Tensor z, torch::Tensor w_norm, double eps) {
+torch::Tensor qwen4_gdn_norm_sigmoid_bf16(torch::Tensor raw_out, torch::Tensor z, torch::Tensor w_norm, double eps, c10::optional<torch::Tensor> d_active_m) {
     const int T = (int)raw_out.size(0);
     const int nv = (int)raw_out.size(1);
     const int D = (int)raw_out.size(2);
     const int total_rows = T * nv;
     auto out = torch::empty({T, nv * D}, raw_out.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     const int blocks = (total_rows + 7) / 8;
     qwen4_gdn_norm_sigmoid_kernel<<<blocks, 256, 0, stream>>>(
@@ -3226,7 +3230,93 @@ torch::Tensor qwen4_gdn_norm_sigmoid_bf16(torch::Tensor raw_out, torch::Tensor z
         reinterpret_cast<const __nv_bfloat16 *>(z.data_ptr()),
         w_norm.data_ptr<float>(),
         reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()),
-        total_rows, D, (float)eps);
+        ap, total_rows, nv, D, (float)eps);
+    return out;
+}
+
+// Guarded BF16 small-M GEMV (M <= 8, K % 8 == 0): streams each weight row ONCE across M tokens,
+// and skips 100% of DRAM reads in <2us when *d_active_m <= 0!
+template <int M_FIXED>
+__global__ void qwen4_bf16_linear_small_m_kernel(
+    const __nv_bfloat16 * __restrict__ x,  // [M, K]
+    const __nv_bfloat16 * __restrict__ w,  // [N, K]
+    __nv_bfloat16 * __restrict__ out,      // [M, N]
+    const int32_t * __restrict__ d_active_m,
+    int N, int K
+) {
+    const int active_m = (d_active_m != nullptr) ? *d_active_m : M_FIXED;
+    if (active_m <= 0) return;
+
+    extern __shared__ uint4 smem_x[];
+    const int n_vec = K >> 3; // 8 BF16 per uint4
+    const uint4 * x_v = reinterpret_cast<const uint4 *>(x);
+    const int total_vec = M_FIXED * n_vec;
+    for (int i = threadIdx.x; i < total_vec; i += blockDim.x) {
+        smem_x[i] = x_v[i];
+    }
+    __syncthreads();
+
+    const int hw_id   = threadIdx.x >> 4; // 0..15 (16 output rows/CTA)
+    const int hw_lane = threadIdx.x & 15; // 0..15 (16 lanes/row, 256B coalesced)
+    const int r = blockIdx.x * 16 + hw_id;
+    if (r >= N) return;
+
+    const uint4 * w_row = reinterpret_cast<const uint4 *>(w + (int64_t)r * K);
+    float acc[M_FIXED];
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) acc[m] = 0.0f;
+
+    for (int k = hw_lane; k < n_vec; k += 16) {
+        const uint4 wv = w_row[k];
+        const __nv_bfloat162 * wb = reinterpret_cast<const __nv_bfloat162 *>(&wv);
+        float2 wf0 = __bfloat1622float2(wb[0]);
+        float2 wf1 = __bfloat1622float2(wb[1]);
+        float2 wf2 = __bfloat1622float2(wb[2]);
+        float2 wf3 = __bfloat1622float2(wb[3]);
+        #pragma unroll
+        for (int m = 0; m < M_FIXED; ++m) {
+            const uint4 xv = smem_x[m * n_vec + k];
+            const __nv_bfloat162 * xb = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+            float2 xf0 = __bfloat1622float2(xb[0]);
+            float2 xf1 = __bfloat1622float2(xb[1]);
+            float2 xf2 = __bfloat1622float2(xb[2]);
+            float2 xf3 = __bfloat1622float2(xb[3]);
+            acc[m] = fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y, acc[m]));
+            acc[m] = fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y, acc[m]));
+            acc[m] = fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y, acc[m]));
+            acc[m] = fmaf(wf3.x, xf3.x, fmaf(wf3.y, xf3.y, acc[m]));
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < M_FIXED; ++m) {
+        float v = subwarp_reduce_sum<16>(acc[m]);
+        if (hw_lane == 0 && m < active_m) {
+            out[(int64_t)m * N + r] = __float2bfloat16(v);
+        }
+    }
+}
+
+torch::Tensor qwen4_bf16_linear_small_m(torch::Tensor x, torch::Tensor w, c10::optional<torch::Tensor> d_active_m) {
+    const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
+    TORCH_CHECK(M >= 1 && M <= 8 && (K & 7) == 0 && M * K * 2 <= 48000);
+    auto out = torch::empty({M, N}, x.options());
+    const int32_t * ap = d_active_m.has_value() ? d_active_m->data_ptr<int32_t>() : nullptr;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    const int grid = (N + 15) / 16;
+    const size_t smem = (size_t)M * (size_t)K * 2;
+    const auto * xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());
+    const auto * wp = reinterpret_cast<const __nv_bfloat16 *>(w.data_ptr());
+    auto * op = reinterpret_cast<__nv_bfloat16 *>(out.data_ptr());
+    switch (M) {
+        case 1: qwen4_bf16_linear_small_m_kernel<1><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 2: qwen4_bf16_linear_small_m_kernel<2><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 3: qwen4_bf16_linear_small_m_kernel<3><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 4: qwen4_bf16_linear_small_m_kernel<4><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 5: qwen4_bf16_linear_small_m_kernel<5><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 6: qwen4_bf16_linear_small_m_kernel<6><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 7: qwen4_bf16_linear_small_m_kernel<7><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+        case 8: qwen4_bf16_linear_small_m_kernel<8><<<grid, 256, smem, stream>>>(xp, wp, op, ap, N, K); break;
+    }
     return out;
 }
 
@@ -3285,14 +3375,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("mxfp8_to_nvfp4_expert", &mxfp8_to_nvfp4_expert, "Convert MXFP8 expert to NVFP4 on GPU");
     m.def("nvfp4_to_q3_b16", &nvfp4_to_q3_b16, "Convert NVFP4 tensor to Q3_B16 on GPU");
     m.def("nvfp4_to_q2_b16", &nvfp4_to_q2_b16, "Convert NVFP4 tensor to Q2_B16 on GPU");
-    m.def("qwen4_hc_norm_bf16", &qwen4_hc_norm_bf16, "Fused Qwen4 grouped HC RMSNorm");
-    m.def("qwen4_hc_silu_split_bf16", &qwen4_hc_silu_split_bf16, "Fused Qwen4 HC scale + SiLU + inject split");
-    m.def("qwen4_hc_post_mix_bf16", &qwen4_hc_post_mix_bf16, "Fused Qwen4 HC sigmoid gate + stream mean");
-    m.def("qwen4_hc_combine_bf16", &qwen4_hc_combine_bf16, "Fused Qwen4 HC residual combine");
-    m.def("qwen4_router_topk8_f32", &qwen4_router_topk8_f32, "Fused single-warp softmax + top-8 + renorm");
-    m.def("qwen4_swiglu_bf16", &qwen4_swiglu_bf16, "Fused Qwen4 SwiGLU");
-    m.def("qwen4_sh_gate_add_bf16", &qwen4_sh_gate_add_bf16, "Fused Qwen4 shared expert sigmoid gate + add");
-    m.def("qwen4_hc_pack_fp8", &qwen4_hc_pack_fp8, "Fused Qwen4 per-stream FP8 E4M3 PP hop pack (2x wire compression)");
-    m.def("qwen4_hc_unpack_fp8", &qwen4_hc_unpack_fp8, "Fused Qwen4 per-stream FP8 E4M3 PP hop unpack");
-    m.def("qwen4_gdn_norm_sigmoid_bf16", &qwen4_gdn_norm_sigmoid_bf16, "Fused Qwen4 GDN per-head RMSNorm + sigmoid(z) gate");
+    m.def("qwen4_hc_norm_bf16", &qwen4_hc_norm_bf16, "Fused Qwen4 grouped HC RMSNorm",
+          py::arg("res_hc"), py::arg("w_norm"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_hc_silu_split_bf16", &qwen4_hc_silu_split_bf16, "Fused Qwen4 HC scale + SiLU + inject split",
+          py::arg("lo_inj"), py::arg("lr"), py::arg("hc"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_hc_post_mix_bf16", &qwen4_hc_post_mix_bf16, "Fused Qwen4 HC sigmoid gate + stream mean",
+          py::arg("xn_flat"), py::arg("gate"), py::arg("hc"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_hc_combine_bf16", &qwen4_hc_combine_bf16, "Fused Qwen4 HC residual combine",
+          py::arg("res_hc"), py::arg("blk"), py::arg("inj"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_router_topk8_f32", &qwen4_router_topk8_f32, "Fused single-warp softmax + top-8 + renorm",
+          py::arg("logits"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_swiglu_bf16", &qwen4_swiglu_bf16, "Fused Qwen4 SwiGLU",
+          py::arg("sh_gu"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_sh_gate_add_bf16", &qwen4_sh_gate_add_bf16, "Fused Qwen4 shared expert sigmoid gate + add",
+          py::arg("cur"), py::arg("sh_gate_inp"), py::arg("sh_out"), py::arg("moe_out"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_hc_pack_fp8", &qwen4_hc_pack_fp8, "Fused Qwen4 per-stream FP8 E4M3 PP hop pack (2x wire compression)",
+          py::arg("res_hc"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_hc_unpack_fp8", &qwen4_hc_unpack_fp8, "Fused Qwen4 per-stream FP8 E4M3 PP hop unpack",
+          py::arg("pkt"), py::arg("hc"), py::arg("H"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_gdn_norm_sigmoid_bf16", &qwen4_gdn_norm_sigmoid_bf16, "Fused Qwen4 GDN per-head RMSNorm + sigmoid(z) gate",
+          py::arg("raw_out"), py::arg("z"), py::arg("w_norm"), py::arg("eps"), py::arg("d_active_m") = c10::nullopt);
+    m.def("qwen4_bf16_linear_small_m", &qwen4_bf16_linear_small_m, "Guarded BF16 small-M GEMV (M<=8, d_active_m early exit)",
+          py::arg("x"), py::arg("w"), py::arg("d_active_m") = c10::nullopt);
 }

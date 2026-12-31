@@ -224,28 +224,40 @@ def nvfp4_to_q2_b16(
 
 # ---- Fused Qwen4 Hyper-Connection, Router & Shared-Expert Glue Ops ----
 
-def qwen4_hc_norm_bf16(res_hc: torch.Tensor, w_norm: torch.Tensor, eps: float) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_hc_norm_bf16(res_hc.contiguous(), w_norm.contiguous(), float(eps))
+def qwen4_hc_norm_bf16(
+    res_hc: torch.Tensor, w_norm: torch.Tensor, eps: float, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_hc_norm_bf16(res_hc.contiguous(), w_norm.contiguous(), float(eps), d_active_m)
 
 
-def qwen4_hc_silu_split_bf16(lo_inj: torch.Tensor, lr: int, hc: int) -> tuple[torch.Tensor, torch.Tensor]:
-    return _nvfp4_ext().qwen4_hc_silu_split_bf16(lo_inj.contiguous(), int(lr), int(hc))
+def qwen4_hc_silu_split_bf16(
+    lo_inj: torch.Tensor, lr: int, hc: int, *, d_active_m: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _nvfp4_ext().qwen4_hc_silu_split_bf16(lo_inj.contiguous(), int(lr), int(hc), d_active_m)
 
 
-def qwen4_hc_post_mix_bf16(xn_flat: torch.Tensor, gate: torch.Tensor, hc: int) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_hc_post_mix_bf16(xn_flat.contiguous(), gate.contiguous(), int(hc))
+def qwen4_hc_post_mix_bf16(
+    xn_flat: torch.Tensor, gate: torch.Tensor, hc: int, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_hc_post_mix_bf16(xn_flat.contiguous(), gate.contiguous(), int(hc), d_active_m)
 
 
-def qwen4_hc_combine_bf16(res_hc: torch.Tensor, blk: torch.Tensor, inj: torch.Tensor) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_hc_combine_bf16(res_hc.contiguous(), blk.contiguous(), inj.contiguous())
+def qwen4_hc_combine_bf16(
+    res_hc: torch.Tensor, blk: torch.Tensor, inj: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_hc_combine_bf16(res_hc.contiguous(), blk.contiguous(), inj.contiguous(), d_active_m)
 
 
-def qwen4_router_topk8_f32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    return _nvfp4_ext().qwen4_router_topk8_f32(logits.contiguous())
+def qwen4_router_topk8_f32(
+    logits: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _nvfp4_ext().qwen4_router_topk8_f32(logits.contiguous(), d_active_m)
 
 
-def qwen4_swiglu_bf16(sh_gu: torch.Tensor) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_swiglu_bf16(sh_gu.contiguous())
+def qwen4_swiglu_bf16(
+    sh_gu: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_swiglu_bf16(sh_gu.contiguous(), d_active_m)
 
 
 def qwen4_sh_gate_add_bf16(
@@ -253,18 +265,24 @@ def qwen4_sh_gate_add_bf16(
     sh_gate_inp: torch.Tensor,
     sh_out: torch.Tensor,
     moe_out: torch.Tensor,
+    *,
+    d_active_m: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _nvfp4_ext().qwen4_sh_gate_add_bf16(
-        cur.contiguous(), sh_gate_inp.contiguous(), sh_out.contiguous(), moe_out.contiguous(),
+        cur.contiguous(), sh_gate_inp.contiguous(), sh_out.contiguous(), moe_out.contiguous(), d_active_m,
     )
 
 
-def qwen4_hc_pack_fp8(res_hc: torch.Tensor) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_hc_pack_fp8(res_hc.contiguous())
+def qwen4_hc_pack_fp8(
+    res_hc: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_hc_pack_fp8(res_hc.contiguous(), d_active_m)
 
 
-def qwen4_hc_unpack_fp8(pkt: torch.Tensor, hc: int, H: int) -> torch.Tensor:
-    return _nvfp4_ext().qwen4_hc_unpack_fp8(pkt.contiguous(), int(hc), int(H))
+def qwen4_hc_unpack_fp8(
+    pkt: torch.Tensor, hc: int, H: int, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_hc_unpack_fp8(pkt.contiguous(), int(hc), int(H), d_active_m)
 
 
 def qwen4_gdn_norm_sigmoid_bf16(
@@ -272,7 +290,15 @@ def qwen4_gdn_norm_sigmoid_bf16(
     z: torch.Tensor,
     w_norm: torch.Tensor,
     eps: float,
+    *,
+    d_active_m: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _nvfp4_ext().qwen4_gdn_norm_sigmoid_bf16(
-        raw_out.contiguous(), z.contiguous(), w_norm.contiguous(), float(eps),
+        raw_out.contiguous(), z.contiguous(), w_norm.contiguous(), float(eps), d_active_m,
     )
+
+
+def qwen4_bf16_linear_small_m(
+    x: torch.Tensor, w: torch.Tensor, *, d_active_m: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _nvfp4_ext().qwen4_bf16_linear_small_m(x.contiguous(), w.contiguous(), d_active_m)
