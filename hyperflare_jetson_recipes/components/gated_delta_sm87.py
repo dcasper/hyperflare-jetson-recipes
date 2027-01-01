@@ -726,6 +726,8 @@ def gdn_commit_all(
     head_dim: int = 128,
 ) -> None:
     """Replay only the accepted prefix [0..emitted_count-1] into every GDN layer's live state."""
+    state_indices = state_indices.contiguous()
+    emitted_counts = emitted_counts.contiguous()
     from hyperflare_jetson_recipes.components.ptq1_0_linear import (
         op_gdn_commit_conv_all_cuda,
         op_gdn_commit_conv_cuda,

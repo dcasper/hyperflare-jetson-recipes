@@ -2176,8 +2176,10 @@ __global__ void q4_0_tc32_warp_kernel(
     void * __restrict__ dst,
     const int nb32,
     const int N,
-    const float softcap = 0.0f
+    const float softcap = 0.0f,
+    const int * __restrict__ d_active_m = nullptr
 ) {
+    if (d_active_m != nullptr && *d_active_m <= 0) return;
     constexpr int NPASS = (NCOLS + 7) >> 3;
     constexpr int CPAD = (NCOLS & 1) ? NCOLS : (NCOLS + 1);
 
@@ -4065,15 +4067,26 @@ void q4_0_mmvq_bf16_guarded(
 ) {
     const int M = (int)out.size(0);
     const int N = (int)out.size(1);
-    TORCH_CHECK((M == 1 || M == 2) && K % QK_Q8_0 == 0);
+    TORCH_CHECK((M >= 1 && M <= 4) && K % QK_Q8_0 == 0);
     const int nb32 = (int)K >> 5;
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const uint4 * qsp = reinterpret_cast<const uint4 *>(qs.data_ptr());
+    const uint32_t * qsp32 = reinterpret_cast<const uint32_t *>(qs.data_ptr());
     const __half * sp = reinterpret_cast<const __half *>(scales.data_ptr());
     const uint8_t * vy = x_q8.data_ptr<uint8_t>();
     void * dst = out.data_ptr();
     const int * am = d_active_m.data_ptr<int>();
-    if (M == 2) {
+    if (M == 4) {
+        constexpr int WARPS = 2;
+        const int grid = (N + WARPS * 16 - 1) / (WARPS * 16);
+        q4_0_tc32_warp_kernel<4, false, WARPS, false><<<grid, WARPS * 32, 0, stream>>>(
+            qsp32, sp, vy, dst, nb32, N, 0.0f, am);
+    } else if (M == 3) {
+        constexpr int WARPS = 2;
+        const int grid = (N + WARPS * 16 - 1) / (WARPS * 16);
+        q4_0_tc32_warp_kernel<3, false, WARPS, false><<<grid, WARPS * 32, 0, stream>>>(
+            qsp32, sp, vy, dst, nb32, N, 0.0f, am);
+    } else if (M == 2) {
         const int grid = (N + 7) >> 3;
         mul_mat_vec_q4_0_sw_kernel<2, false, 16, 6, false><<<grid, 128, 0, stream>>>(
             qsp, sp, vy, dst, nb32, N, 0.0f, am);

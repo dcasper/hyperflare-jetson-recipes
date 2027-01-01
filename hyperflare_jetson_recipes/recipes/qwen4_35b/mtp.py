@@ -932,9 +932,9 @@ class PreparedQwen4PeerMTPRound:
         ctrl = torch.empty((4 * b,), dtype=torch.int32, device=device)
         self.bridge.broadcast_from_root(None, ctrl)
         ctrl_2d = ctrl.view(b, 4)
-        emitted = ctrl_2d[:, 0]
-        new_status = ctrl_2d[:, 1]
-        new_generated = ctrl_2d[:, 2]
+        emitted = ctrl_2d[:, 0].contiguous()
+        new_status = ctrl_2d[:, 1].contiguous()
+        new_generated = ctrl_2d[:, 2].contiguous()
 
         match = active[None, :] & (slots[None, :] == slot_ids[:, None])
         matched = match.any(1)

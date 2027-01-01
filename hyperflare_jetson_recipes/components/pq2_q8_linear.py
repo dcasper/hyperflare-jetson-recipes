@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib.util
+import os
 from pathlib import Path
 import torch
 from torch.utils.cpp_extension import load as load_cpp_extension
@@ -19,8 +21,26 @@ from .vit_q2q4 import op_vit_bias_add_inplace_bf16
 @lru_cache(maxsize=1)
 def _pq2_q8_ext():
     src = Path(__file__).resolve().parents[1] / "csrc" / "pq2_q8_ops.cu"
+    name = "hyperflare_pq2_q8_cuda"
+    # Fast-path: load prebuilt cached .so directly (avoids ninja/nvcc/CUDA_HOME on worker nodes).
+    roots = []
+    env_dir = os.environ.get("TORCH_EXTENSIONS_DIR", "").strip()
+    if env_dir:
+        roots.append(Path(env_dir))
+    roots.append(Path.home() / ".cache" / "torch_extensions")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        cands = list(root.glob(f"{name}/{name}.so")) + list(root.glob(f"*/{name}/{name}.so"))
+        for so in sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True):
+            if so.stat().st_mtime >= src.stat().st_mtime:
+                spec = importlib.util.spec_from_file_location(name, str(so))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
     return load_cpp_extension(
-        name="hyperflare_pq2_q8_cuda",
+        name=name,
         sources=[str(src)],
         extra_cuda_cflags=["-O3", "--use_fast_math"],
         verbose=False,
@@ -670,7 +690,7 @@ class Q4Linear:
                 op_quantize_q8_32_q4_bf16(x.contiguous(), q8)
             out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
             if M <= 16:
-                if M in (1, 2) and d_active_m is not None:
+                if M in (1, 2, 3, 4) and d_active_m is not None:
                     op_q4_0_mmvq_bf16_guarded(self.qs, self.scales, q8, out, d_active_m, K)
                 else:
                     op_q4_0_mmvq_bf16(self.qs, self.scales, q8, out, K)

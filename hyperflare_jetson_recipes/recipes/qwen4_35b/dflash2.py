@@ -316,29 +316,29 @@ def load_qwen4_dflash2_weights(dflash_dir: Path, device: torch.device) -> Qwen4D
 
 
 class Qwen4DFlash2KVState:
-    """Sliding-window BF16 context KV ring buffer [L, 1, HKV, SWA+1, HD] on Rank 0 (20 MiB total).
+    """Per-slot sliding-window BF16 context KV ring buffer [L, capacity, HKV, SWA+1+blk, HD] on Rank 0.
 
     Slot `swa` is a dedicated trash slot for invalid/padded tokens so they never overwrite slot 0.
-    `ring_gen` and `ring_pos` tag every slot to prevent stale cross-request KV contamination.
+    `ring_gen` and `ring_pos` tag every (request_slot, ring_pos) entry to prevent stale cross-request KV contamination.
     """
 
-    def __init__(self, df_cfg: Qwen4DFlash2Config, device: torch.device):
+    def __init__(self, df_cfg: Qwen4DFlash2Config, device: torch.device, capacity: int = 1):
         self.config = df_cfg
+        self.capacity = int(capacity)
         self.swa = int(df_cfg.sliding_window)
         self.max_block_size = 16
-        # Layout: [0..swa) = ring context, [swa] = invalid-token sink slot, [swa+1..swa+1+max_block_size) = zero-copy draft block scratch
         self.k_ctx = torch.zeros(
-            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
+            (df_cfg.num_layers, self.capacity, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
             dtype=torch.bfloat16,
             device=device,
         )
         self.v_ctx = torch.zeros(
-            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
+            (df_cfg.num_layers, self.capacity, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
             dtype=torch.bfloat16,
             device=device,
         )
-        self.ring_pos = torch.full((self.swa + 1,), -1, dtype=torch.int32, device=device)
-        self.ring_gen = torch.full((self.swa + 1,), -1, dtype=torch.int64, device=device)
+        self.ring_pos = torch.full((self.capacity, self.swa + 1), -1, dtype=torch.int32, device=device)
+        self.ring_gen = torch.full((self.capacity, self.swa + 1), -1, dtype=torch.int64, device=device)
 
     def scratch_tensors(self) -> tuple[torch.Tensor, ...]:
         return (self.k_ctx, self.v_ctx)
@@ -370,23 +370,24 @@ class PreparedQwen4DFlash2Context:
         )
         self.inv_freq = persistent_copy(inv.contiguous())
 
-    def _absorb_slice(
+    def project_kv(self, aux_c: torch.Tensor) -> torch.Tensor:
+        proj = self.fc(aux_c.contiguous())
+        pn = fused_add_rmsnorm(proj, None, self.df.enc_norm, torch.empty_like(proj), self.df_cfg.rms_norm_eps)
+        return self.ctx_kv(pn)
+
+    def _scatter_kv_slice(
         self,
-        aux_c: torch.Tensor,
+        kv: torch.Tensor,
         pos_c: torch.Tensor,
         valid_c: torch.Tensor,
-        req_gen: torch.Tensor,
+        gen_c: torch.Tensor,
+        slot_c: torch.Tensor,
     ) -> None:
         df_cfg = self.df_cfg
         swa = self.kv_state.swa
-        T = int(aux_c.shape[0])
-        aux_c = torch.where(valid_c[:, None], aux_c, 0)
-        proj = self.fc(aux_c)
-        pn = fused_add_rmsnorm(proj, None, self.df.enc_norm, torch.empty_like(proj), df_cfg.rms_norm_eps)
-        kv = self.ctx_kv(pn)
-
+        T = int(kv.shape[0])
         safe_pos = pos_c.clamp_min(0)
-        # Route invalid/padded tokens to dedicated trash slot `swa` so they NEVER overwrite slot 0!
+        # Route invalid/padded tokens to each slot's dedicated trash slot `swa` so they NEVER overwrite live ring entries!
         dst_slots = torch.where(valid_c, safe_pos.remainder(swa), swa)
         ang = safe_pos.float()[:, None] * self.inv_freq[None, :]
         cs = ang.cos().unsqueeze(1)
@@ -397,19 +398,51 @@ class PreparedQwen4DFlash2Context:
             k_raw = kv[:, i * 2 * kv_stride : i * 2 * kv_stride + kv_stride].view(T, df_cfg.num_kv_heads, df_cfg.head_dim).float()
             k_n = k_raw * torch.rsqrt(k_raw.pow(2).mean(-1, keepdim=True) + df_cfg.rms_norm_eps) * self.df.ctx_k_norms[i]
             k1, k2 = k_n[..., :64], k_n[..., 64:]
-            k_rot = torch.cat((k1 * cs - k2 * sn, k2 * cs + k1 * sn), dim=-1).to(torch.bfloat16).transpose(0, 1)  # [2, T, 128]
-            v_raw = kv[:, i * 2 * kv_stride + kv_stride : (i + 1) * 2 * kv_stride].view(T, df_cfg.num_kv_heads, df_cfg.head_dim).transpose(0, 1)
+            k_rot = torch.cat((k1 * cs - k2 * sn, k2 * cs + k1 * sn), dim=-1).to(torch.bfloat16)  # [T, 2, 128]
+            v_raw = kv[:, i * 2 * kv_stride + kv_stride : (i + 1) * 2 * kv_stride].view(T, df_cfg.num_kv_heads, df_cfg.head_dim)
 
-            self.kv_state.k_ctx[i, 0, :, dst_slots, :] = k_rot
-            self.kv_state.v_ctx[i, 0, :, dst_slots, :] = v_raw
+            self.kv_state.k_ctx[i].transpose(1, 2)[slot_c, dst_slots] = k_rot
+            self.kv_state.v_ctx[i].transpose(1, 2)[slot_c, dst_slots] = v_raw
 
         neg1_i32 = torch.full((T,), -1, dtype=torch.int32, device=self.device)
         neg1_i64 = torch.full((T,), -1, dtype=torch.int64, device=self.device)
-        self.kv_state.ring_pos[dst_slots] = torch.where(valid_c, safe_pos.to(torch.int32), neg1_i32)
-        self.kv_state.ring_gen[dst_slots] = torch.where(valid_c, req_gen.expand(T), neg1_i64)
+        self.kv_state.ring_pos[slot_c, dst_slots] = torch.where(valid_c, safe_pos.to(torch.int32), neg1_i32)
+        self.kv_state.ring_gen[slot_c, dst_slots] = torch.where(valid_c, gen_c, neg1_i64)
+
+    def _absorb_slice(
+        self,
+        aux_c: torch.Tensor,
+        pos_c: torch.Tensor,
+        valid_c: torch.Tensor,
+        gen_c: torch.Tensor,
+        slot_c: torch.Tensor,
+    ) -> None:
+        aux_c = torch.where(valid_c[:, None], aux_c, 0)
+        kv = self.project_kv(aux_c)
+        self._scatter_kv_slice(kv, pos_c, valid_c, gen_c, slot_c)
+
+    def absorb_preprojected_kv(
+        self,
+        kv: torch.Tensor,
+        counts: torch.Tensor,
+        metadata: Metadata,
+        req_gens: torch.Tensor,
+        safe_slots: torch.Tensor,
+    ) -> None:
+        positions = metadata.positions
+        req_idx = metadata.requests
+        offset = positions - metadata.starts[req_idx]
+        valid = (positions >= 0) & (offset >= 0) & (offset < counts[req_idx])
+        self._scatter_kv_slice(kv, positions, valid, req_gens[req_idx], safe_slots[req_idx])
 
     def absorb_chunk(
-        self, aux_c: torch.Tensor, start_idx: int, counts: torch.Tensor, metadata: Metadata, req_gen: torch.Tensor,
+        self,
+        aux_c: torch.Tensor,
+        start_idx: int,
+        counts: torch.Tensor,
+        metadata: Metadata,
+        req_gens: torch.Tensor,
+        safe_slots: torch.Tensor,
     ) -> None:
         T_c = int(aux_c.shape[0])
         e0 = start_idx + T_c
@@ -417,22 +450,32 @@ class PreparedQwen4DFlash2Context:
         req_c = metadata.requests[start_idx:e0]
         offset_c = pos_c - metadata.starts[req_c]
         valid_c = (pos_c >= 0) & (offset_c >= 0) & (offset_c < counts[req_c])
-        self._absorb_slice(aux_c.contiguous(), pos_c, valid_c, req_gen)
+        self._absorb_slice(aux_c.contiguous(), pos_c, valid_c, req_gens[req_c], safe_slots[req_c])
 
     def __call__(
-        self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata: Metadata, req_gen: torch.Tensor,
+        self,
+        auxiliary: torch.Tensor,
+        counts: torch.Tensor,
+        metadata: Metadata,
+        req_gens: torch.Tensor,
+        safe_slots: torch.Tensor,
     ) -> None:
         positions = metadata.positions
-        offset = positions - metadata.starts[metadata.requests]
-        count = counts[metadata.requests]
+        req_idx = metadata.requests
+        offset = positions - metadata.starts[req_idx]
+        count = counts[req_idx]
         valid = (positions >= 0) & (offset >= 0) & (offset < count)
+        gen_all = req_gens[req_idx]
+        slot_all = safe_slots[req_idx]
         T = int(auxiliary.shape[0])
         if T <= 512:
-            self._absorb_slice(auxiliary.contiguous(), positions, valid, req_gen)
+            self._absorb_slice(auxiliary.contiguous(), positions, valid, gen_all, slot_all)
             return
         for s0 in range(0, T, 512):
             e0 = min(s0 + 512, T)
-            self._absorb_slice(auxiliary[s0:e0].contiguous(), positions[s0:e0], valid[s0:e0], req_gen)
+            self._absorb_slice(
+                auxiliary[s0:e0].contiguous(), positions[s0:e0], valid[s0:e0], gen_all[s0:e0], slot_all[s0:e0],
+            )
 
 
 class PreparedQwen4DFlash2Draft:
@@ -458,8 +501,8 @@ class PreparedQwen4DFlash2Draft:
         self.width = width
         self.block_size = max(self.df_cfg.block_size, width)
         self.device = device
-        if batch != 1:
-            raise ValueError(f"PreparedQwen4DFlash2Draft supports batch=1, got {batch}")
+        if batch not in (1, 2):
+            raise ValueError(f"PreparedQwen4DFlash2Draft supports batch in (1, 2), got {batch}")
 
         inv = 1.0 / (
             self.df_cfg.rope_theta
@@ -514,12 +557,15 @@ class PreparedQwen4DFlash2Draft:
 
     def __call__(
         self,
-        tok_ids: torch.Tensor,      # [blk] int32
-        before_i32: torch.Tensor,   # [1] int32 (ctx_len)
-        req_gen: torch.Tensor,      # [] int64 (request generation)
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tok_ids: torch.Tensor,      # [b * blk] int32
+        before_i32: torch.Tensor,   # [b] int32 (ctx_len)
+        req_gens: torch.Tensor,     # [b] int64 (request generations)
+        safe_slots: torch.Tensor,   # [b] int64 (request slot indices in [0, capacity))
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         df_cfg = self.df_cfg
+        b = self.batch
         T = self.block_size
+        BT = b * T
         swa = self.kv_state.swa
         dev = self.device
 
@@ -529,21 +575,24 @@ class PreparedQwen4DFlash2Draft:
             vocab_size=df_cfg.vocab_size, hidden_size=df_cfg.hidden_size,
         )
 
-        positions = before_i32.clamp_min(0).to(torch.float32) + torch.arange(T, dtype=torch.float32, device=dev)
+        positions = (
+            before_i32.clamp_min(0).to(torch.float32)[:, None]
+            + torch.arange(T, dtype=torch.float32, device=dev)[None, :]
+        ).reshape(BT)
         ang = positions[:, None] * self.inv_freq[None, :]
         cos_buf = ang.cos().contiguous()
         sin_buf = ang.sin().contiguous()
 
-        # Generation-tagged sliding-window ring mask: excludes stale slots from prior requests!
-        slot_ok = (
-            (self.kv_state.ring_gen[:swa] == req_gen)
-            & (self.kv_state.ring_pos[:swa] >= 0)
-            & (self.kv_state.ring_pos[:swa] < before_i32[0])
-        )
-        ctx_valid = slot_ok.unsqueeze(0).expand(T, swa)
-        sink_mask = torch.zeros((T, 1), dtype=torch.bool, device=dev)
-        blk_mask = self.blk_tril if df_cfg.block_causal else torch.ones((T, T), dtype=torch.bool, device=dev)
-        full_mask = torch.cat((ctx_valid, sink_mask, blk_mask), dim=1).unsqueeze(0).unsqueeze(0)  # [1, 1, T, swa+1+T]
+        # Per-slot generation-tagged sliding-window ring mask: excludes stale slots from prior/other requests!
+        r_gen = self.kv_state.ring_gen.index_select(0, safe_slots)[:, :swa]  # [b, swa]
+        r_pos = self.kv_state.ring_pos.index_select(0, safe_slots)[:, :swa]  # [b, swa]
+        slot_ok = (r_gen == req_gens[:, None]) & (r_pos >= 0) & (r_pos < before_i32[:, None])  # [b, swa]
+        ctx_valid = slot_ok.unsqueeze(1).expand(b, T, swa)
+        sink_mask = torch.zeros((b, T, 1), dtype=torch.bool, device=dev)
+        blk_mask = (
+            self.blk_tril if df_cfg.block_causal else torch.ones((T, T), dtype=torch.bool, device=dev)
+        ).unsqueeze(0).expand(b, T, T)
+        full_mask = torch.cat((ctx_valid, sink_mask, blk_mask), dim=2).unsqueeze(1)  # [b, 1, T, swa+1+T]
 
         for ops in self.layer_ops:
             lw = ops["w"]
@@ -551,24 +600,25 @@ class PreparedQwen4DFlash2Draft:
             attn_in, attn_coeff = ops["attn_conv"].prepare(normed)
             qkv = ops["qkv"](attn_in)
 
-            q = torch.empty((T, df_cfg.num_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
-            k_blk = torch.empty((T, df_cfg.num_kv_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
-            v_blk = torch.empty((T, df_cfg.num_kv_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
+            q = torch.empty((BT, df_cfg.num_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
+            k_blk = torch.empty((BT, df_cfg.num_kv_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
+            v_blk = torch.empty((BT, df_cfg.num_kv_heads, df_cfg.head_dim), dtype=torch.bfloat16, device=dev)
             op_fused_dflash_qkv_norm_rope_bf16(
                 qkv, lw.q_norm, lw.k_norm, cos_buf, sin_buf,
                 q, k_blk, v_blk, df_cfg.num_heads, df_cfg.num_kv_heads, float(df_cfg.rms_norm_eps),
             )
 
             li = ops["index"]
-            self.kv_state.k_ctx[li, 0, :, swa + 1 : swa + 1 + T, :].copy_(k_blk.transpose(0, 1))
-            self.kv_state.v_ctx[li, 0, :, swa + 1 : swa + 1 + T, :].copy_(v_blk.transpose(0, 1))
+            q_b = q.view(b, T, df_cfg.num_heads, df_cfg.head_dim).transpose(1, 2)
+            k_blk_b = k_blk.view(b, T, df_cfg.num_kv_heads, df_cfg.head_dim).transpose(1, 2)
+            v_blk_b = v_blk.view(b, T, df_cfg.num_kv_heads, df_cfg.head_dim).transpose(1, 2)
+            k_ctx_b = self.kv_state.k_ctx[li].index_select(0, safe_slots)[:, :, : swa + 1, :]
+            v_ctx_b = self.kv_state.v_ctx[li].index_select(0, safe_slots)[:, :, : swa + 1, :]
+            k_all = torch.cat((k_ctx_b, k_blk_b), dim=2)
+            v_all = torch.cat((v_ctx_b, v_blk_b), dim=2)
             attended = F.scaled_dot_product_attention(
-                q.transpose(0, 1).unsqueeze(0),
-                self.kv_state.k_ctx[li, :, :, : swa + 1 + T, :],
-                self.kv_state.v_ctx[li, :, :, : swa + 1 + T, :],
-                attn_mask=full_mask,
-                enable_gqa=True,
-            ).squeeze(0).transpose(0, 1).reshape(T, df_cfg.num_heads * df_cfg.head_dim).contiguous()
+                q_b, k_all, v_all, attn_mask=full_mask, enable_gqa=True,
+            ).transpose(1, 2).reshape(BT, df_cfg.num_heads * df_cfg.head_dim).contiguous()
 
             attn_out = ops["o_proj"](attended)
             hidden = hidden + ops["attn_conv"].finish(attn_out, attn_coeff)
@@ -579,19 +629,20 @@ class PreparedQwen4DFlash2Draft:
             ffn_out = ops["ffn_down"](ffn_mid)
             hidden = hidden + ops["ffn_conv"].finish(ffn_out, ffn_coeff)
 
-        pred_h = hidden[1 : self.width, :].contiguous()
+        pred_h = hidden.view(b, T, df_cfg.hidden_size)[:, 1 : self.width, :].reshape(b * (self.width - 1), df_cfg.hidden_size).contiguous()
         normed_pred = fused_add_rmsnorm(pred_h, None, self.df.out_norm, torch.empty_like(pred_h), df_cfg.rms_norm_eps)
-        logits = self.lm_head(normed_pred).unsqueeze(0)  # [1, w-1, V]
-        unary, shortlist_ids = self.selector.prepare_shortlists(logits)
-        sel_feats = self.selector.prepare_features(normed_pred.unsqueeze(0))
+        logits = self.lm_head(normed_pred).view(b, self.width - 1, df_cfg.vocab_size)
+        sel_feats = self.selector.prepare_features(normed_pred.view(b, self.width - 1, df_cfg.hidden_size))
         er_top63 = None
-        if self.width in (4, 6, 8, 10, 12):
-            sl_vals = torch.empty((512,), dtype=torch.float32, device=dev)
-            sl_ids = torch.empty((512,), dtype=torch.int32, device=dev)
-            er_top63 = torch.empty((self.width - 1, 63), dtype=torch.int32, device=dev)
-            for _i in range(self.width - 2):
-                qwen4_vocab_top63_i32(logits[0, _i], sl_vals, sl_ids, er_top63[_i])
-            er_top63[self.width - 2].fill_(-1)
+        if b == 1 and self.width in (4, 6, 8, 9, 10, 12):
+            # Single top-63 scan yields both selector top-16 unary shortlist and Early-Reject top-63 (-0.40 ms/round!)
+            top_k_sel = self.selector.top_k
+            vals63, ids63 = logits.topk(max(63, top_k_sel), dim=-1, sorted=True)
+            unary = vals63[..., :top_k_sel].float()
+            shortlist_ids = ids63[..., :top_k_sel].long()
+            er_top63 = ids63[0, :, :63].to(torch.int32).contiguous()
+        else:
+            unary, shortlist_ids = self.selector.prepare_shortlists(logits)
         return unary, shortlist_ids, sel_feats, er_top63
 
 
@@ -615,12 +666,12 @@ class PreparedQwen4DFlash2Prefill:
     def __call__(self):
         metadata = self.generation.batch.begin()
         slot0 = self.inputs.row_slot_ids[:1].long().clamp(0, self.requests.capacity - 1)
-        req_gen = self.requests.generation.index_select(0, slot0)[0]
+        req_gens = self.requests.generation.index_select(0, slot0)
         dec = self.generation.decoder
         if dec.micro_chunk < dec.tokens:
             M_c = dec.micro_chunk
             def _absorb_chunk(ci: int, taps_c: torch.Tensor) -> None:
-                self.context.absorb_chunk(taps_c, ci * M_c, metadata.lengths, metadata, req_gen)
+                self.context.absorb_chunk(taps_c, ci * M_c, metadata.lengths, metadata, req_gens, slot0)
             sample_hidden, logits, _ = dec(metadata, return_aux_taps=True, tap_chunk_fn=_absorb_chunk)
             save_hidden(sample_hidden, self.pool.last_hidden, metadata.state_rows, metadata.lengths > 0)
             self.generation.batch.finish(metadata)
@@ -631,7 +682,7 @@ class PreparedQwen4DFlash2Prefill:
             self.generation.batch.finish(metadata)
             self.generation.sampling.run(logits)
             assert aux_taps is not None
-            self.context(aux_taps, metadata.lengths, metadata, req_gen)
+            self.context(aux_taps, metadata.lengths, metadata, req_gens, slot0)
 
 
 class PreparedQwen4DFlash2Round:
@@ -683,7 +734,7 @@ class PreparedQwen4DFlash2Round:
         self.draft_generation = draft_generation
         self.draft_offset = draft_offset
         self.gdn_layers = rank_gdn_layers(cfg, weights.rank, weights.world_size, mtp=False)
-        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 10, 12) and weights.world_size == 3)
+        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 9, 10, 12) and weights.world_size == 3)
 
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,
@@ -850,10 +901,12 @@ class PreparedQwen4DFlash2Round:
             sampled = torch.zeros_like(before)
 
             blk = self.draft.block_size
-            draft_tok_ids = torch.full((blk,), self.df_cfg.mask_token_id, dtype=torch.int32, device=device)
-            draft_tok_ids[0] = torch.where(active[0], pending[0].to(torch.int32), torch.zeros((), dtype=torch.int32, device=device))
-            req_gen = req.generation[safe][0]
-            unary, shortlist_ids, sel_feats, er_top63 = self.draft(draft_tok_ids, before.to(torch.int32), req_gen)
+            draft_tok_ids = torch.full((b, blk), self.df_cfg.mask_token_id, dtype=torch.int32, device=device)
+            draft_tok_ids[:, 0] = torch.where(active, pending.to(torch.int32), torch.zeros_like(pending, dtype=torch.int32))
+            req_gens = req.generation[safe]
+            unary, shortlist_ids, sel_feats, er_top63 = self.draft(
+                draft_tok_ids.reshape(b * blk).contiguous(), before.to(torch.int32), req_gens, safe,
+            )
 
             markov_token = torch.where(active, pending, 0)
             prop_scratch = {
@@ -931,10 +984,12 @@ class PreparedQwen4DFlash2Round:
             else None
         )
 
+        ctx_overlapped = False
         if self.use_early_reject:
             assert self.target_decoder.lm_head is not None
-            n_chunks = w // 2
-            two_i32 = torch.full((1,), 2, dtype=torch.int32, device=device)
+            mc = self.target_decoder.micro_chunk
+            n_chunks = w // mc
+            mc_i32 = torch.full((1,), mc, dtype=torch.int32, device=device)
             zero_i32 = torch.zeros((1,), dtype=torch.int32, device=device)
             params0 = req.parameters[safe][0].contiguous()
             top_k_i32 = req.top_k[safe][:1].to(torch.int32).contiguous()
@@ -960,21 +1015,24 @@ class PreparedQwen4DFlash2Round:
             def _verify_chunk_fn(ci: int, chunk_hc: torch.Tensor, alive_i32: torch.Tensor) -> torch.Tensor:
                 if ci == n_chunks - 1:
                     return alive_i32
-                chunk_live = (alive_i32 > 0) & (t_lengths[:1] > (2 * ci))
-                m_guard = torch.where(chunk_live, two_i32, zero_i32)
+                s_c = mc * ci
+                e_c = s_c + mc
+                chunk_live = (alive_i32 > 0) & (t_lengths[:1] > s_c)
+                m_guard = torch.where(chunk_live, mc_i32, zero_i32)
                 chunk_h = self.target_decoder._hc_head_mix(chunk_hc, d_active_m=m_guard)
-                c_ids = er_cand_ids[2 * ci : 2 * ci + 2]
+                c_ids = er_cand_ids[s_c:e_c]
                 sl_logits = qwen4_q4_0_shortlist_logits_f32(
                     lm_qs, lm_sc, chunk_h, c_ids, cfg.vocab_size, d_active_m=m_guard,
                 )
                 return qwen4_shortlist_early_reject_i32(
                     sl_logits, c_ids,
-                    p_draft_all[2 * ci : 2 * ci + 2],
-                    valid_draft[0, 2 * ci : 2 * ci + 2],
+                    p_draft_all[s_c:e_c],
+                    valid_draft[0, s_c:e_c],
                     ver_seed, ver_off, params0, top_k_i32, gram_i32, t_lengths[:1],
                     alive_i32, ci, 0.50,
                 )
 
+            ctx_overlapped = (n_chunks >= 3 and mc in (2, 3, 4))
             sample_hidden, logits, aux_taps, ple_deferred = self.target_decoder(
                 target_meta,
                 spec_records=spec_records,
@@ -982,16 +1040,19 @@ class PreparedQwen4DFlash2Round:
                 defer_ple_commit=True,
                 verify_chunk_fn=_verify_chunk_fn,
                 verify_produces_logits=False,
+                ctx_chunk_fn=(self.context.project_kv if ctx_overlapped else None),
             )
             assert logits is not None
             logits_bw = logits.view(b, w, cfg.vocab_size)
             del logits
         else:
+            ctx_overlapped = bool(self.target_decoder.user_pipelined and self.weights.world_size == 3)
             sample_hidden, logits, aux_taps, ple_deferred = self.target_decoder(
                 target_meta,
                 spec_records=spec_records,
                 return_aux_taps=True,
                 defer_ple_commit=True,
+                ctx_chunk_fn=(self.context.project_kv if ctx_overlapped else None),
             )
             logits_bw = logits.view(b, w, cfg.vocab_size)
             del logits
@@ -1031,7 +1092,7 @@ class PreparedQwen4DFlash2Round:
 
         if spec_records is not None:
             gdn_commit_all(
-                self.pool, spec_records, state_rows.to(torch.int32), committed.emitted_count.to(torch.int32),
+                self.pool, spec_records, state_rows.to(torch.int32).contiguous(), committed.emitted_count.to(torch.int32).contiguous(),
                 num_k_heads=cfg.ssm_num_k_heads, num_v_heads=cfg.ssm_num_v_heads, head_dim=cfg.ssm_head_dim,
             )
             del spec_records
@@ -1045,7 +1106,10 @@ class PreparedQwen4DFlash2Round:
 
         # ---- 4. Absorb all emitted_count accepted `next_mix` taps into DFlash-2 BF16 KV ----
         assert aux_taps is not None
-        self.context(aux_taps, committed.emitted_count, target_meta, req.generation[safe][0])
+        if ctx_overlapped:
+            self.context.absorb_preprojected_kv(aux_taps, committed.emitted_count, target_meta, req.generation[safe], safe)
+        else:
+            self.context(aux_taps, committed.emitted_count, target_meta, req.generation[safe], safe)
 
 
 class PreparedQwen4PeerDFlash2Round:
@@ -1081,7 +1145,7 @@ class PreparedQwen4PeerDFlash2Round:
         self.width = width
         self.device = device
         self.gdn_layers = rank_gdn_layers(cfg, weights.rank, weights.world_size, mtp=False)
-        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 10, 12) and weights.world_size == 3)
+        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 9, 10, 12) and weights.world_size == 3)
 
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,
@@ -1181,9 +1245,9 @@ class PreparedQwen4PeerDFlash2Round:
         ctrl = torch.empty((4 * b,), dtype=torch.int32, device=device)
         self.bridge.broadcast_from_root(None, ctrl)
         ctrl_2d = ctrl.view(b, 4)
-        emitted = ctrl_2d[:, 0]
-        new_status = ctrl_2d[:, 1]
-        new_generated = ctrl_2d[:, 2]
+        emitted = ctrl_2d[:, 0].contiguous()
+        new_status = ctrl_2d[:, 1].contiguous()
+        new_generated = ctrl_2d[:, 2].contiguous()
 
         match = active[None, :] & (slots[None, :] == slot_ids[:, None])
         matched = match.any(1)

@@ -130,7 +130,7 @@ class NVFP4MoE:
         out = torch.empty((M, self.hidden_size), dtype=torch.bfloat16, device=x.device)
         # Use v6c direct vectorized decode for M<=8 when E>=128 (Qwen4 E=256: beats ver_v4 by -10..-15 ms!)
         # and M<=4 for smaller E (Inkling E=64: beats ver_v4 by -3.9 ms at M=4!).
-        decode_max_m = 8 if self.ws.num_experts >= 128 else 4
+        decode_max_m = 16 if self.ws.num_experts >= 128 else 4
         if M <= decode_max_m:
             if self.quant_mode == "q2":
                 fn = ext.moe_q2_b16_decode_bf16

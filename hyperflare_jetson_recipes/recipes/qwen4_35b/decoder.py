@@ -226,7 +226,19 @@ class PreparedQwen4Decoder:
         self.in_taps = self.rank_in_taps[self.rank]
         self.out_taps = self.rank_out_taps[self.rank]
 
+        self.user_pipelined = False
         if (
+            self.dflash_taps
+            and self.mode == "prefill"
+            and self.rows == 1
+            and self.tokens >= 1024
+            and self.tokens % 512 == 0
+            and self.world_size >= 2
+            and self.weights.head_on_rank0
+        ):
+            # FP8 taps: 512 * (8208 + 10272) = 9.02 MiB/hop < 10.0 MiB roce_runtime slot_bytes!
+            self.micro_chunk = 512
+        elif (
             self.dflash_taps
             and self.mode == "prefill"
             and self.rows == 1
@@ -235,7 +247,6 @@ class PreparedQwen4Decoder:
             and self.world_size >= 2
             and self.weights.head_on_rank0
         ):
-            # 256 * (8208 + 5*4096) = 7.00 MiB/hop < 8.00 MiB roce_runtime slot_bytes!
             self.micro_chunk = 256
         elif (
             self.mode == "prefill"
@@ -249,13 +260,33 @@ class PreparedQwen4Decoder:
         elif (
             self.mode == "verify"
             and self.rows == 1
+            and self.tokens in (9, 12)
+            and self.world_size == 3
+            and self.weights.head_on_rank0
+        ):
+            # 3x3 (w=9) / 4x3 (w=12) Split-Verify: cuts constant 14L Q4_0 dense passes from 5 -> 3 and hits M=8 lm_head!
+            self.micro_chunk = 3
+        elif (
+            self.mode == "verify"
+            and self.rows == 1
             and self.tokens >= 4
             and self.tokens % 2 == 0
             and self.world_size == 3
             and self.weights.head_on_rank0
         ):
-            # Intra-round Split-Verify micro-pipelining (2x2 for w=4, 3x2 for w=6, 4x2 for w=8) across all 3 PP ranks!
+            # Intra-round Split-Verify micro-pipelining (2x2 for w=4, 3x2 for w=6, 4x2 for w=8, 5x2 for w=10)
             self.micro_chunk = 2
+        elif (
+            self.mode == "verify"
+            and self.rows == 2
+            and self.tokens >= 4
+            and self.tokens % 2 == 0
+            and self.world_size == 3
+            and self.weights.head_on_rank0
+        ):
+            # User-Pipelined B=2 Split-Verify: chunk 0 = User 0 (w tok), chunk 1 = User 1 (w tok) across 3 PP ranks!
+            self.micro_chunk = self.tokens // 2
+            self.user_pipelined = True
         else:
             self.micro_chunk = self.tokens
 
@@ -267,7 +298,7 @@ class PreparedQwen4Decoder:
                 head_dim_vo=cfg.head_dim,
                 page_size=PAGE_TOKENS,
                 max_tokens=self.micro_chunk,
-                batch_size=rows,
+                batch_size=(1 if self.user_pipelined else rows),
                 max_pages=max_pages,
                 kv_mode="k4v8_int4",
                 workspace=fi_ws,
@@ -370,6 +401,7 @@ class PreparedQwen4Decoder:
         *,
         defer_commit: bool,
         hist_override: torch.Tensor | None = None,
+        rows_override: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         cfg = self.config
         lw = pl.w
@@ -377,7 +409,7 @@ class PreparedQwen4Decoder:
         assert lw.ple_norm_key is not None and lw.ple_norm_query is not None
         assert lw.ple_norm_conv is not None and lw.ple_conv1d is not None
         T, hc, H = res_hc.shape
-        B = self.rows
+        B = self.rows if rows_override is None else rows_override
         w_per_row = T // B
 
         key = _rms_norm_grouped(pl.ple_key(emb_bf16).reshape(T, hc, H), lw.ple_norm_key, cfg.rms_norm_eps)
@@ -442,6 +474,7 @@ class PreparedQwen4Decoder:
         spec_is_first_chunk: bool = True,
         spec_is_last_chunk: bool = True,
         tap_out: list[torch.Tensor | None] | None = None,
+        page_table_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cfg = self.config
         lw = pl.w
@@ -543,7 +576,8 @@ class PreparedQwen4Decoder:
             attn_out_buf = torch.empty((T, cfg.num_heads, cfg.head_dim), dtype=torch.bfloat16, device=self.device)
             attended = self.flashinfer_attn.run_packed(
                 q_out, kv_cache_u8, pl.local_attn_idx, self.num_local_attn,
-                m.page_table, cache_seqlens, cu_q_i32, attn_out_buf,
+                page_table_override if page_table_override is not None else m.page_table,
+                cache_seqlens, cu_q_i32, attn_out_buf,
                 already_planned=True,
             )
             attn_gated = torch.empty((T, cfg.num_heads * cfg.head_dim), dtype=torch.bfloat16, device=self.device)
@@ -587,6 +621,7 @@ class PreparedQwen4Decoder:
         verify_produces_logits: bool = True,
         early_reject_peer: bool = False,
         tap_chunk_fn=None,
+        ctx_chunk_fn=None,
     ):
         cfg = self.config
         T, H, hc = self.tokens, cfg.hidden, cfg.hc_count
@@ -660,39 +695,56 @@ class PreparedQwen4Decoder:
 
         fp8_row_bytes = hc * H + hc * 4  # 8208 B/tok (16B-aligned, 2.00x smaller than 16384 B BF16!)
 
-        # ---- PIPELINED IN-GRAPH MICRO-CHUNK PREFILL (all ranks compute & transfer in parallel!) ----
+        # ---- PIPELINED IN-GRAPH MICRO-CHUNK PREFILL / SPLIT-VERIFY (all ranks compute & transfer in parallel!) ----
         if self.micro_chunk < T:
-            assert self.bridge is not None and B == 1 and self.weights.head_on_rank0
+            assert self.bridge is not None and (B == 1 or self.user_pipelined) and self.weights.head_on_rank0
             M_c = self.micro_chunk
             n_chunks = T // M_c
             zero_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
-            total_live = m.live_counts[:1].to(torch.int32).contiguous()
-            starts_i32 = m.starts[:1].to(torch.int32)
 
             lc_list: list[torch.Tensor] = []
             cu_q_list: list[torch.Tensor] = []
             cseq_list: list[torch.Tensor] = []
-            for ci in range(n_chunks):
-                s0 = ci * M_c
-                e0 = s0 + M_c
-                lc_c = (total_live - s0).clamp(0, M_c).contiguous()
-                lc_list.append(lc_c)
-                cu_q_list.append(torch.cat((zero_i32, lc_c), dim=0).contiguous())
-                cum_c = total_live.clamp(0, e0)
-                cseq_list.append(torch.where(lc_c > 0, starts_i32 + cum_c, zero_i32).contiguous())
+            pt_list: list[torch.Tensor] = []
+            sr32_list: list[torch.Tensor] = []
+            sr64_list: list[torch.Tensor] = []
+            if self.user_pipelined:
+                assert B == 2 and n_chunks == 2
+                for ci in range(n_chunks):
+                    lc_c = m.lengths[ci : ci + 1].to(torch.int32).contiguous()
+                    lc_list.append(lc_c)
+                    cu_q_list.append(torch.cat((zero_i32, lc_c), dim=0).contiguous())
+                    cseq_list.append(
+                        torch.where(lc_c > 0, m.starts[ci : ci + 1].to(torch.int32) + lc_c, zero_i32).contiguous()
+                    )
+                    pt_list.append(m.page_table[ci : ci + 1].contiguous())
+                    sr32_list.append(state_rows_i32[ci : ci + 1].contiguous())
+                    sr64_list.append(state_rows_i64[ci : ci + 1])
+            else:
+                total_live = m.live_counts[:1].to(torch.int32).contiguous()
+                starts_i32 = m.starts[:1].to(torch.int32)
+                for ci in range(n_chunks):
+                    s0 = ci * M_c
+                    e0 = s0 + M_c
+                    lc_c = (total_live - s0).clamp(0, M_c).contiguous()
+                    lc_list.append(lc_c)
+                    cu_q_list.append(torch.cat((zero_i32, lc_c), dim=0).contiguous())
+                    cum_c = total_live.clamp(0, e0)
+                    cseq_list.append(torch.where(lc_c > 0, starts_i32 + cum_c, zero_i32).contiguous())
+                    pt_list.append(m.page_table)
+                    sr32_list.append(state_rows_i32)
+                    sr64_list.append(state_rows_i64)
 
             ple_emb_all: torch.Tensor | None = None
             ple_hist_cur: torch.Tensor | None = None
             ple_padded_parts: list[torch.Tensor] = []
+            ple_b2_conv_hists: list[torch.Tensor | None] = [None] * n_chunks
             ple_layer_idx_rec: int = -1
 
-            # For Split-Verify micro-pipelining (mode=="verify", spec_records!=None):
-            # clone live GDN state into per-layer scratch buffers so chunk ci+1 sees chunk ci's
-            # exact recurrent state while leaving live pool state untouched until verified commit!
             verify_gdn_tmp: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
             gdn_layer_ids = tuple(pl.w.index for pl in self.layers if pl.kind == "linear_attention")
             zero_row_i32 = torch.zeros((1,), dtype=torch.int32, device=self.device)
-            if spec_records is not None and gdn_layer_ids:
+            if spec_records is not None and gdn_layer_ids and not self.user_pipelined:
                 for lid in gdn_layer_ids:
                     _rec_reg = self.pool.region(f"layer{lid}.recurrent")
                     verify_gdn_tmp[lid] = (
@@ -705,6 +757,7 @@ class PreparedQwen4Decoder:
             finished_hc: list[torch.Tensor | None] = [None] * n_chunks
             finished_h: list[torch.Tensor | None] = [None] * n_chunks
             finished_taps: list[torch.Tensor | None] = [None] * n_chunks
+            finished_ctx_kv: list[torch.Tensor | None] = [None] * n_chunks
             finished_live: list[torch.Tensor | None] = [None] * n_chunks
             W = self.world_size
             out_row_bytes = fp8_row_bytes + self._tap_fp8_bytes(self.out_taps, H)
@@ -721,7 +774,15 @@ class PreparedQwen4Decoder:
                 and not verify_produces_logits
                 and W == 3
                 and n_chunks >= 3
-                and M_c == 2
+                and M_c in (2, 3, 4)
+            )
+            overlap_b2_lm_head = (
+                self.rank == 0
+                and self.lm_head is not None
+                and not return_all_hc
+                and self.user_pipelined
+                and W == 3
+                and n_chunks == 2
             )
             alive = torch.ones((1,), dtype=torch.int32, device=self.device) if early_reject else None
             alive_send_buf = torch.zeros((4,), dtype=torch.int32, device=self.device) if early_reject else None
@@ -729,6 +790,12 @@ class PreparedQwen4Decoder:
             peers = tuple(r for r in range(1, W))
 
             use_async_prefill = (is_prefill and not early_reject and W >= 2 and os.environ.get("QWEN4_ASYNC_PREFILL_TCP", "1") == "1")
+            stream_sample_h = bool(use_async_prefill and not return_all_hc and B == 1 and int(m.sample_indices.numel()) == 1)
+            sampled_h_acc: torch.Tensor | None = (
+                torch.zeros((1, H), dtype=torch.bfloat16, device=self.device)
+                if (stream_sample_h and self.rank == 0)
+                else None
+            )
             if use_async_prefill:
                 seq_base = self.bridge.snapshot_seq()
 
@@ -795,12 +862,22 @@ class PreparedQwen4Decoder:
                     )
 
                 def _finish_r0_chunk(ci_recv: int, recv_pkt: torch.Tensor) -> None:
+                    nonlocal sampled_h_acc
                     unpacked_hc, unpacked_taps = self._unpack_hop_pkt(
                         recv_pkt, fp8_row_bytes, hc, H, self.in_taps,
                         d_active_m=lc_list[ci_recv],
                     )
                     if return_all_hc:
                         finished_hc[ci_recv] = unpacked_hc
+                    elif stream_sample_h:
+                        assert sampled_h_acc is not None
+                        h_c = self._hc_head_mix(unpacked_hc, d_active_m=lc_list[ci_recv])
+                        s_r = ci_recv * M_c
+                        sidx = m.sample_indices[0]
+                        local_i = (sidx - s_r).clamp(0, M_c - 1)
+                        in_c = (sidx >= s_r) & (sidx < s_r + M_c)
+                        sampled_h_acc = torch.where(in_c, h_c.index_select(0, local_i.unsqueeze(0)), sampled_h_acc)
+                        del h_c
                     else:
                         h_c = self._hc_head_mix(unpacked_hc, d_active_m=lc_list[ci_recv])
                         live_c = (torch.arange(M_c, device=self.device, dtype=torch.int32) < lc_list[ci_recv][0])[:, None]
@@ -932,10 +1009,21 @@ class PreparedQwen4Decoder:
                         slots_c = None if slots is None else slots[s0:e0].contiguous()
                     cos_c = None if cos is None else cos[s0:e0].contiguous()
                     sin_c = None if sin is None else sin[s0:e0].contiguous()
+                    pt_c = pt_list[ci_run]
+                    sr32_c = sr32_list[ci_run]
+                    sr64_c = sr64_list[ci_run]
                     if self.flashinfer_attn is not None:
-                        self.flashinfer_attn.plan_device(m.page_table, cseq_c, cu_q_c)
+                        self.flashinfer_attn.plan_device(pt_c, cseq_c, cu_q_c)
                     local_tap_buf: list[torch.Tensor | None] | None = (
                         [None] * len(self.local_taps) if self.local_taps else None
+                    )
+                    sub_rec_c: GDNSpecRecords | None = (
+                        GDNSpecRecords.allocate(
+                            gdn_layer_ids, 1, M_c, cfg.gdn_conv_channels,
+                            cfg.ssm_num_k_heads, cfg.ssm_num_v_heads, cfg.ssm_head_dim, self.device,
+                        )
+                        if (self.user_pipelined and spec_records is not None and gdn_layer_ids)
+                        else None
                     )
                     for pl in self.layers:
                         if self.rank == 0 and self.disk_ple is not None and pl.w.index in cfg.ple_layers and pl.ple_key is not None:
@@ -946,35 +1034,46 @@ class PreparedQwen4Decoder:
                                 )
                             cur_res, conv_hists_c = self._apply_ple(
                                 pl, cur_res, ple_emb_all[s0:e0].contiguous(),
-                                state_rows_i64, lc_c.to(torch.int64),
+                                sr64_c, lc_c.to(torch.int64),
                                 defer_commit=defer_ple_commit,
-                                hist_override=ple_hist_cur if defer_ple_commit else None,
+                                hist_override=(ple_hist_cur if (defer_ple_commit and not self.user_pipelined) else None),
+                                rows_override=1,
                             )
                             if defer_ple_commit and conv_hists_c is not None:
                                 padded_c = conv_hists_c[0]  # [hist + M_c, hc*H]
                                 ple_layer_idx_rec = pl.w.index
-                                if ci_run == 0:
-                                    ple_padded_parts.append(padded_c)
+                                if self.user_pipelined:
+                                    ple_b2_conv_hists[ci_run] = padded_c.contiguous()
                                 else:
-                                    ple_padded_parts.append(padded_c[cfg.ple_hist_len :])
-                                ple_hist_cur = padded_c[M_c : M_c + cfg.ple_hist_len].contiguous()
+                                    if ci_run == 0:
+                                        ple_padded_parts.append(padded_c)
+                                    else:
+                                        ple_padded_parts.append(padded_c[cfg.ple_hist_len :])
+                                    ple_hist_cur = padded_c[M_c : M_c + cfg.ple_hist_len].contiguous()
                         c_ov, s_ov = verify_gdn_tmp.get(pl.w.index, (None, None))
-                        use_live_row = (ci_run == 0) or (c_ov is None)
+                        use_live_row = self.user_pipelined or (ci_run == 0) or (c_ov is None)
                         cur_res = self._run_layer(
                             pl, cur_res,
                             m=m, cu_q_i32=cu_q_c,
-                            state_rows_i32=(state_rows_i32 if use_live_row else zero_row_i32),
+                            state_rows_i32=(sr32_c if use_live_row else zero_row_i32),
                             kv_cache_u8=kv_cache_u8, cos=cos_c, sin=sin_c,
                             slots=slots_c, cache_seqlens=cseq_c,
                             d_active_m=lc_c, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
-                            spec_records=spec_records,
+                            spec_records=(sub_rec_c if self.user_pipelined else spec_records),
                             conv_state_override=c_ov,
                             ssm_state_override=s_ov,
-                            spec_step_offset=s0,
-                            spec_is_first_chunk=(ci_run == 0),
-                            spec_is_last_chunk=(ci_run == n_chunks - 1),
+                            spec_step_offset=(0 if self.user_pipelined else s0),
+                            spec_is_first_chunk=(self.user_pipelined or ci_run == 0),
+                            spec_is_last_chunk=(self.user_pipelined or ci_run == n_chunks - 1),
                             tap_out=local_tap_buf,
+                            page_table_override=(pt_c if self.user_pipelined else None),
                         )
+                    if sub_rec_c is not None and spec_records is not None:
+                        spec_records.conv_x[:, ci_run].copy_(sub_rec_c.conv_x[:, 0])
+                        spec_records.k_norm[:, ci_run].copy_(sub_rec_c.k_norm[:, 0])
+                        spec_records.delta[:, ci_run].copy_(sub_rec_c.delta[:, 0])
+                        spec_records.decay[:, ci_run].copy_(sub_rec_c.decay[:, 0])
+                        del sub_rec_c
                     send_pkt = self._pack_hop_pkt(
                         cur_res, None if self.rank == 0 else in_taps_buf, local_tap_buf,
                         d_active_m=lc_c,
@@ -983,8 +1082,8 @@ class PreparedQwen4Decoder:
                     d_send_m = lc_c
                     del cur_res, local_tap_buf
                 elif overlap_sv_lm_head and self.rank == 0:
-                    # Rank 0 drain bubble (~12 ms idle while R1/R2 finish tail chunks):
-                    # overlap lm_head on already-received chunks at zero wall-clock cost!
+                    # Rank 0 drain bubble (idle while R1/R2 finish tail chunks):
+                    # overlap lm_head + DFlash-2 ctx_kv projection on already-received chunks at zero wall-clock cost!
                     if step == n_chunks:
                         prefix_n = n_chunks - 2
                         prefix_h = torch.cat([finished_h[k] for k in range(prefix_n)], dim=0).contiguous()  # type: ignore[arg-type]
@@ -994,6 +1093,15 @@ class PreparedQwen4Decoder:
                             if finished_live[k] is not None:
                                 lc_k = torch.where(finished_live[k][:, None], lc_k, 0)
                             finished_logits[k] = lc_k
+                        if ctx_chunk_fn is not None and all(finished_taps[k] is not None for k in range(prefix_n)):
+                            prefix_taps = (
+                                finished_taps[0]
+                                if prefix_n == 1
+                                else torch.cat([finished_taps[k] for k in range(prefix_n)], dim=0).contiguous()  # type: ignore[arg-type]
+                            )
+                            prefix_kv = ctx_chunk_fn(prefix_taps)
+                            for k in range(prefix_n):
+                                finished_ctx_kv[k] = prefix_kv[k * M_c : (k + 1) * M_c]
                     elif step == n_chunks + 1:
                         ci_prev = n_chunks - 2
                         h_prev = finished_h[ci_prev]
@@ -1002,6 +1110,16 @@ class PreparedQwen4Decoder:
                         if finished_live[ci_prev] is not None:
                             lg_prev = torch.where(finished_live[ci_prev][:, None], lg_prev, 0)
                         finished_logits[ci_prev] = lg_prev
+                        if ctx_chunk_fn is not None and finished_taps[ci_prev] is not None:
+                            finished_ctx_kv[ci_prev] = ctx_chunk_fn(finished_taps[ci_prev])
+                elif overlap_b2_lm_head and self.rank == 0 and step == n_chunks + 1:
+                    # User-Pipelined B=2 Rank 0 drain bubble (step 3, while R2 finishes User 1):
+                    # overlap User 0 lm_head + DFlash-2 ctx_kv projection at zero wall-clock cost!
+                    h0 = finished_h[0]
+                    assert h0 is not None
+                    finished_logits[0] = self.project_logits(h0)
+                    if ctx_chunk_fn is not None and finished_taps[0] is not None:
+                        finished_ctx_kv[0] = ctx_chunk_fn(finished_taps[0])
 
                 src_peer = (self.rank - 1) % W
                 ci_recv = step - src_peer
@@ -1081,13 +1199,21 @@ class PreparedQwen4Decoder:
                     return None, None, None, None
                 return None, None
 
-            if defer_ple_commit and ple_padded_parts and ple_layer_idx_rec >= 0:
-                ple_deferred = PLEDeferredCommit(
-                    layer_index=ple_layer_idx_rec,
-                    prev_histories=tuple(ple_prev_histories),
-                    conv_histories=(torch.cat(ple_padded_parts, dim=0).contiguous(),),
-                    state_rows=state_rows_i64,
-                )
+            if defer_ple_commit and ple_layer_idx_rec >= 0:
+                if self.user_pipelined and all(h is not None for h in ple_b2_conv_hists):
+                    ple_deferred = PLEDeferredCommit(
+                        layer_index=ple_layer_idx_rec,
+                        prev_histories=tuple(ple_prev_histories),
+                        conv_histories=tuple(h for h in ple_b2_conv_hists),  # type: ignore[arg-type]
+                        state_rows=state_rows_i64,
+                    )
+                elif ple_padded_parts:
+                    ple_deferred = PLEDeferredCommit(
+                        layer_index=ple_layer_idx_rec,
+                        prev_histories=tuple(ple_prev_histories),
+                        conv_histories=(torch.cat(ple_padded_parts, dim=0).contiguous(),),
+                        state_rows=state_rows_i64,
+                    )
             del verify_gdn_tmp
 
             assert self.lm_head is not None
@@ -1096,20 +1222,34 @@ class PreparedQwen4Decoder:
                 cat_hc = torch.cat(finished_hc, dim=0)  # type: ignore[arg-type]
                 all_hc = cat_hc.reshape(T, hc * H).contiguous()
                 final_h = self._hc_head_mix(cat_hc)
+                h_last_overlap = None
                 finished_hc.clear()
+            elif stream_sample_h:
+                assert sampled_h_acc is not None
+                all_hc = None
+                final_h = None
+                h_last_overlap = None
+                finished_h.clear()
             else:
                 assert all(h is not None for h in finished_h)
                 all_hc = None
                 final_h = torch.cat([h for h in finished_h], dim=0)  # type: ignore[arg-type]
-                h_last_overlap = finished_h[n_chunks - 1] if overlap_sv_lm_head else None
+                h_last_overlap = finished_h[n_chunks - 1] if (overlap_sv_lm_head or overlap_b2_lm_head) else None
                 finished_h.clear()
-            aux_taps = (
-                torch.cat([t for t in finished_taps], dim=0).contiguous()  # type: ignore[arg-type]
-                if (self.dflash_taps and tap_chunk_fn is None)
-                else None
-            )
+            if self.dflash_taps and tap_chunk_fn is None:
+                if ctx_chunk_fn is not None and (overlap_sv_lm_head or overlap_b2_lm_head):
+                    for k in range(n_chunks):
+                        if finished_ctx_kv[k] is None:
+                            assert finished_taps[k] is not None
+                            finished_ctx_kv[k] = ctx_chunk_fn(finished_taps[k])
+                    aux_taps = torch.cat([kv for kv in finished_ctx_kv], dim=0).contiguous()  # type: ignore[arg-type]
+                else:
+                    aux_taps = torch.cat([t for t in finished_taps], dim=0).contiguous()  # type: ignore[arg-type]
+            else:
+                aux_taps = None
             finished_taps.clear()
-            sampled_h = final_h[m.sample_indices].contiguous()
+            finished_ctx_kv.clear()
+            sampled_h = sampled_h_acc.contiguous() if stream_sample_h else final_h[m.sample_indices].contiguous()
             if overlap_sv_lm_head:
                 ci_last = n_chunks - 1
                 h_last = h_last_overlap
@@ -1118,6 +1258,13 @@ class PreparedQwen4Decoder:
                 if finished_live[ci_last] is not None:
                     lg_last = torch.where(finished_live[ci_last][:, None], lg_last, 0)
                 finished_logits[ci_last] = lg_last
+                logits = torch.cat([lg for lg in finished_logits], dim=0)[m.sample_indices].contiguous()  # type: ignore[arg-type]
+                finished_logits.clear()
+            elif overlap_b2_lm_head:
+                ci_last = n_chunks - 1
+                h_last = h_last_overlap
+                assert h_last is not None
+                finished_logits[ci_last] = self.project_logits(h_last)
                 logits = torch.cat([lg for lg in finished_logits], dim=0)[m.sample_indices].contiguous()  # type: ignore[arg-type]
                 finished_logits.clear()
             else:

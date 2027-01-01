@@ -315,7 +315,11 @@ def prepare(
     torch.cuda.empty_cache()
     release_unused()
 
-    roce_max_tokens = cfg.hc_count * min(config.prefill_chunk_size, 512)
+    roce_max_tokens = (
+        max(2560, cfg.hc_count * min(config.prefill_chunk_size, 512))
+        if (dflash_enabled and config.prefill_chunk_size >= 1024)
+        else (cfg.hc_count * min(config.prefill_chunk_size, 512))
+    )
     with phase(progress, "Initialize SM87 PP TCP/RoCE transport"):
         roce_runtime = create_roce_runtime(
             group,
@@ -345,20 +349,33 @@ def prepare(
 
     kv_va_budget = total_memory
     row_va_budget = total_memory
+    max_rows_va = max(state_rows + 1, row_va_budget // max_row_bytes)
+    max_pages_va = max(pages, kv_va_budget // bytes_per_page)
     if core_storage is not None:
+        gran = core_storage.granularity
         remaining_va = (core_storage.DEVICE_BASE + core_storage.RESERVATION_BYTES) - core_storage._device_cursor
+        if world_size >= 3:
+            # Cap snapshot rows identically on all ranks in tight PP=3 VA windows so all 3 ranks keep >131K KV VA!
+            snapshots = min(snapshots, 32)
+            state_rows = slots + snapshots
         if remaining_va < 2 * total_memory:
             if remaining_va <= (1 << 30):
-                usable_va = max(0, remaining_va - (32 << 20))
-                kv_va_budget = min(total_memory, (usable_va * 2) // 3)
+                usable_va = max(0, remaining_va - (16 << 20))
                 row_va_budget = min(total_memory, usable_va // 3)
+                max_rows_va = max(state_rows + 1, row_va_budget // max_row_bytes)
+                row_va_used = ((max_rows_va * layout.row_bytes + gran - 1) // gran) * gran
+                kv_va_budget = max(0, min(total_memory, usable_va - row_va_used))
+                max_pages_va = max(pages, kv_va_budget // bytes_per_page)
             else:
                 usable_va = max(0, remaining_va - (512 << 20))
-                kv_va_budget = min(total_memory, (usable_va * 3) // 4)
                 row_va_budget = min(total_memory, usable_va // 4)
+                max_rows_va = max(state_rows + 1, row_va_budget // max_row_bytes)
+                row_va_used = ((max_rows_va * layout.row_bytes + gran - 1) // gran) * gran
+                kv_va_budget = max(0, min(total_memory, usable_va - row_va_used))
+                max_pages_va = max(pages, kv_va_budget // bytes_per_page)
 
     spec_shapes = (
-        tuple((b, w) for b, w in config.speculative_shapes if (not dflash_enabled) or b == 1)
+        tuple((b, w) for b, w in config.speculative_shapes if (not dflash_enabled) or b in (1, 2))
         if spec_enabled
         else ()
     )
@@ -375,8 +392,8 @@ def prepare(
             world_size=world_size,
             mtp=mtp_enabled,
             storage=core_storage,
-            maximum_pages=max(pages, kv_va_budget // bytes_per_page),
-            maximum_rows=max(state_rows + 1, row_va_budget // max_row_bytes),
+            maximum_pages=max_pages_va,
+            maximum_rows=max_rows_va,
             backed_slots=min(state_rows + 1, 1 + slots) if core_storage is not None else None,
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
@@ -399,7 +416,7 @@ def prepare(
             draft_offset = torch.zeros_like(requests.generation)
         if dflash_enabled and rank == 0:
             assert weights.dflash is not None
-            dflash_kv_state = Qwen4DFlash2KVState(weights.dflash.config, device)
+            dflash_kv_state = Qwen4DFlash2KVState(weights.dflash.config, device, capacity=slots)
 
         disk_ple: DiskPLEState | None = None
         ple_req = str(config.parameters.ple_dir).strip()
