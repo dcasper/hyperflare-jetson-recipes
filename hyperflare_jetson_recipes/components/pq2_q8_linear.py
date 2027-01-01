@@ -639,12 +639,12 @@ class Q4Linear:
         K = self.in_features
         N = self.out_features
         if self.use_hmma_prefill:
-            if q8 is None and 256 <= M < 1024 and K <= 3072:
+            if q8 is None and 128 <= M < 1024:
                 assert x is not None
                 out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
                 op_q4_0_hmma_bf16(self.qs, self.scales, x.contiguous(), out, self.bias, K, d_active_m)
                 return out
-            if q8 is None and (M >= 1024 or (M >= 512 and K > 3072)):
+            if q8 is None and M >= 1024:
                 assert x is not None
                 max_elems = self.workspace.max_dequant_elems
                 chunk_rows = max(64, (max_elems // K) & ~63)

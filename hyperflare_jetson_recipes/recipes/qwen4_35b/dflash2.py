@@ -325,13 +325,15 @@ class Qwen4DFlash2KVState:
     def __init__(self, df_cfg: Qwen4DFlash2Config, device: torch.device):
         self.config = df_cfg
         self.swa = int(df_cfg.sliding_window)
+        self.max_block_size = 16
+        # Layout: [0..swa) = ring context, [swa] = invalid-token sink slot, [swa+1..swa+1+max_block_size) = zero-copy draft block scratch
         self.k_ctx = torch.zeros(
-            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1, df_cfg.head_dim),
+            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
             dtype=torch.bfloat16,
             device=device,
         )
         self.v_ctx = torch.zeros(
-            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1, df_cfg.head_dim),
+            (df_cfg.num_layers, 1, df_cfg.num_kv_heads, self.swa + 1 + self.max_block_size, df_cfg.head_dim),
             dtype=torch.bfloat16,
             device=device,
         )
@@ -454,7 +456,7 @@ class PreparedQwen4DFlash2Draft:
         self.kv_state = kv_state
         self.batch = batch
         self.width = width
-        self.block_size = self.df_cfg.block_size
+        self.block_size = max(self.df_cfg.block_size, width)
         self.device = device
         if batch != 1:
             raise ValueError(f"PreparedQwen4DFlash2Draft supports batch=1, got {batch}")
@@ -539,8 +541,9 @@ class PreparedQwen4DFlash2Draft:
             & (self.kv_state.ring_pos[:swa] < before_i32[0])
         )
         ctx_valid = slot_ok.unsqueeze(0).expand(T, swa)
+        sink_mask = torch.zeros((T, 1), dtype=torch.bool, device=dev)
         blk_mask = self.blk_tril if df_cfg.block_causal else torch.ones((T, T), dtype=torch.bool, device=dev)
-        full_mask = torch.cat((ctx_valid, blk_mask), dim=1).unsqueeze(0).unsqueeze(0)  # [1, 1, 8, swa+8]
+        full_mask = torch.cat((ctx_valid, sink_mask, blk_mask), dim=1).unsqueeze(0).unsqueeze(0)  # [1, 1, T, swa+1+T]
 
         for ops in self.layer_ops:
             lw = ops["w"]
@@ -557,11 +560,12 @@ class PreparedQwen4DFlash2Draft:
             )
 
             li = ops["index"]
-            k_all = torch.cat((self.kv_state.k_ctx[li, :, :, :swa, :], k_blk.transpose(0, 1).unsqueeze(0)), dim=2)
-            v_all = torch.cat((self.kv_state.v_ctx[li, :, :, :swa, :], v_blk.transpose(0, 1).unsqueeze(0)), dim=2)
+            self.kv_state.k_ctx[li, 0, :, swa + 1 : swa + 1 + T, :].copy_(k_blk.transpose(0, 1))
+            self.kv_state.v_ctx[li, 0, :, swa + 1 : swa + 1 + T, :].copy_(v_blk.transpose(0, 1))
             attended = F.scaled_dot_product_attention(
                 q.transpose(0, 1).unsqueeze(0),
-                k_all, v_all,
+                self.kv_state.k_ctx[li, :, :, : swa + 1 + T, :],
+                self.kv_state.v_ctx[li, :, :, : swa + 1 + T, :],
                 attn_mask=full_mask,
                 enable_gqa=True,
             ).squeeze(0).transpose(0, 1).reshape(T, df_cfg.num_heads * df_cfg.head_dim).contiguous()
@@ -581,7 +585,7 @@ class PreparedQwen4DFlash2Draft:
         unary, shortlist_ids = self.selector.prepare_shortlists(logits)
         sel_feats = self.selector.prepare_features(normed_pred.unsqueeze(0))
         er_top63 = None
-        if self.width in (4, 6, 8):
+        if self.width in (4, 6, 8, 10, 12):
             sl_vals = torch.empty((512,), dtype=torch.float32, device=dev)
             sl_ids = torch.empty((512,), dtype=torch.int32, device=dev)
             er_top63 = torch.empty((self.width - 1, 63), dtype=torch.int32, device=dev)
@@ -679,7 +683,7 @@ class PreparedQwen4DFlash2Round:
         self.draft_generation = draft_generation
         self.draft_offset = draft_offset
         self.gdn_layers = rank_gdn_layers(cfg, weights.rank, weights.world_size, mtp=False)
-        self.use_early_reject = (batch == 1 and width in (4, 6, 8) and weights.world_size == 3)
+        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 10, 12) and weights.world_size == 3)
 
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,
@@ -845,7 +849,7 @@ class PreparedQwen4DFlash2Round:
             base_offset = torch.where(self.draft_generation[safe] == req.generation[safe], self.draft_offset[safe], 0)
             sampled = torch.zeros_like(before)
 
-            blk = self.df_cfg.block_size
+            blk = self.draft.block_size
             draft_tok_ids = torch.full((blk,), self.df_cfg.mask_token_id, dtype=torch.int32, device=device)
             draft_tok_ids[0] = torch.where(active[0], pending[0].to(torch.int32), torch.zeros((), dtype=torch.int32, device=device))
             req_gen = req.generation[safe][0]
@@ -1077,7 +1081,7 @@ class PreparedQwen4PeerDFlash2Round:
         self.width = width
         self.device = device
         self.gdn_layers = rank_gdn_layers(cfg, weights.rank, weights.world_size, mtp=False)
-        self.use_early_reject = (batch == 1 and width in (4, 6, 8) and weights.world_size == 3)
+        self.use_early_reject = (batch == 1 and width in (4, 6, 8, 10, 12) and weights.world_size == 3)
 
         self.target_decoder = PreparedQwen4Decoder(
             weights, pool, bridge,

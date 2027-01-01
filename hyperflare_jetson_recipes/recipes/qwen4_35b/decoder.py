@@ -50,7 +50,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import rotary_position
 
 from .config import PAGE_TOKENS, Qwen4Config, owned_layers, rotary_axes
 from .disk_ple import DiskPLEState
-from .pool import ShardedQwen4Pool, kv_layer_slots, rank_attn_layers
+from .pool import ShardedQwen4Pool, rank_attn_layers
 from .weights import Qwen4LayerWeights, Qwen4Weights
 
 
@@ -209,7 +209,7 @@ class PreparedQwen4Decoder:
         )
 
         local_attn = rank_attn_layers(cfg, self.rank, self.world_size, mtp=pool.mtp)
-        self.num_local_attn = kv_layer_slots(cfg, world_size=self.world_size, mtp=pool.mtp) if len(local_attn) > 0 else 0
+        self.num_local_attn = len(local_attn)
         attn_slot = {il: idx for idx, il in enumerate(local_attn)}
 
         self.dflash_taps = tuple(sorted(int(t) for t in dflash_taps))
@@ -568,9 +568,11 @@ class PreparedQwen4Decoder:
 
         return self._hc_combine(res_hc, ffn_out, ffn_inj, d_active_m=d_active_m)
 
-    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+    def project_logits(
+        self, hidden: torch.Tensor, *, d_active_m: torch.Tensor | None = None
+    ) -> torch.Tensor:
         assert self.lm_head is not None
-        out = self.lm_head(hidden.contiguous())
+        out = self.lm_head(hidden.contiguous(), d_active_m=d_active_m)
         return out if out.dtype == self.logits_dtype else out.to(self.logits_dtype)
 
     def __call__(
@@ -708,6 +710,19 @@ class PreparedQwen4Decoder:
             out_row_bytes = fp8_row_bytes + self._tap_fp8_bytes(self.out_taps, H)
             in_row_bytes = fp8_row_bytes + self._tap_fp8_bytes(self.in_taps, H)
             early_reject = (verify_chunk_fn is not None) or early_reject_peer
+            finished_m: list[torch.Tensor | None] = [None] * n_chunks
+            finished_logits: list[torch.Tensor | None] = [None] * n_chunks
+            overlap_sv_lm_head = (
+                self.rank == 0
+                and self.lm_head is not None
+                and not return_all_hc
+                and early_reject
+                and verify_chunk_fn is not None
+                and not verify_produces_logits
+                and W == 3
+                and n_chunks >= 3
+                and M_c == 2
+            )
             alive = torch.ones((1,), dtype=torch.int32, device=self.device) if early_reject else None
             alive_send_buf = torch.zeros((4,), dtype=torch.int32, device=self.device) if early_reject else None
             alive_recv_buf = torch.zeros((4,), dtype=torch.int32, device=self.device) if early_reject else None
@@ -967,6 +982,26 @@ class PreparedQwen4Decoder:
                     send_dst = (self.rank + 1) % W
                     d_send_m = lc_c
                     del cur_res, local_tap_buf
+                elif overlap_sv_lm_head and self.rank == 0:
+                    # Rank 0 drain bubble (~12 ms idle while R1/R2 finish tail chunks):
+                    # overlap lm_head on already-received chunks at zero wall-clock cost!
+                    if step == n_chunks:
+                        prefix_n = n_chunks - 2
+                        prefix_h = torch.cat([finished_h[k] for k in range(prefix_n)], dim=0).contiguous()  # type: ignore[arg-type]
+                        prefix_logits = self.project_logits(prefix_h)
+                        for k in range(prefix_n):
+                            lc_k = prefix_logits[k * M_c : (k + 1) * M_c]
+                            if finished_live[k] is not None:
+                                lc_k = torch.where(finished_live[k][:, None], lc_k, 0)
+                            finished_logits[k] = lc_k
+                    elif step == n_chunks + 1:
+                        ci_prev = n_chunks - 2
+                        h_prev = finished_h[ci_prev]
+                        assert h_prev is not None
+                        lg_prev = self.project_logits(h_prev, d_active_m=finished_m[ci_prev])
+                        if finished_live[ci_prev] is not None:
+                            lg_prev = torch.where(finished_live[ci_prev][:, None], lg_prev, 0)
+                        finished_logits[ci_prev] = lg_prev
 
                 src_peer = (self.rank - 1) % W
                 ci_recv = step - src_peer
@@ -997,6 +1032,7 @@ class PreparedQwen4Decoder:
                     del recv_pkt
                     if self.rank == 0:
                         if early_reject and d_recv_m is not None:
+                            finished_m[ci_recv] = d_recv_m
                             finished_live[ci_recv] = (
                                 torch.arange(M_c, device=self.device, dtype=torch.int32) < d_recv_m[0]
                             )
@@ -1065,6 +1101,7 @@ class PreparedQwen4Decoder:
                 assert all(h is not None for h in finished_h)
                 all_hc = None
                 final_h = torch.cat([h for h in finished_h], dim=0)  # type: ignore[arg-type]
+                h_last_overlap = finished_h[n_chunks - 1] if overlap_sv_lm_head else None
                 finished_h.clear()
             aux_taps = (
                 torch.cat([t for t in finished_taps], dim=0).contiguous()  # type: ignore[arg-type]
@@ -1073,7 +1110,18 @@ class PreparedQwen4Decoder:
             )
             finished_taps.clear()
             sampled_h = final_h[m.sample_indices].contiguous()
-            logits = None if (verify_chunk_fn is not None and verify_produces_logits) else self.project_logits(sampled_h)
+            if overlap_sv_lm_head:
+                ci_last = n_chunks - 1
+                h_last = h_last_overlap
+                assert h_last is not None
+                lg_last = self.project_logits(h_last, d_active_m=finished_m[ci_last])
+                if finished_live[ci_last] is not None:
+                    lg_last = torch.where(finished_live[ci_last][:, None], lg_last, 0)
+                finished_logits[ci_last] = lg_last
+                logits = torch.cat([lg for lg in finished_logits], dim=0)[m.sample_indices].contiguous()  # type: ignore[arg-type]
+                finished_logits.clear()
+            else:
+                logits = None if (verify_chunk_fn is not None and verify_produces_logits) else self.project_logits(sampled_h)
             if logits is not None and early_reject and all(f is not None for f in finished_live):
                 row_live = torch.cat([f for f in finished_live], dim=0)[m.sample_indices]  # type: ignore[arg-type]
                 logits = logits.clone()

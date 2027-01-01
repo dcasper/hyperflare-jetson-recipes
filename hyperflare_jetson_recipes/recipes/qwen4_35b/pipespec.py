@@ -69,7 +69,7 @@ from .config import PAGE_TOKENS, Qwen4Config, rotary_axes
 from .decoder import _PreparedQwen4Layer, _rms_norm_grouped
 from .disk_ple import DiskPLEState
 from .mtp import PreparedQwen4MTP
-from .pool import ShardedQwen4Pool, kv_layer_slots, rank_attn_layers
+from .pool import ShardedQwen4Pool, rank_attn_layers
 from .weights import Qwen4Weights
 
 PIPE_CTRL_LEN = 16
@@ -217,7 +217,7 @@ class _SingleStageRunner:
         self.rotary_axes = persistent_copy(rotary_axes(cfg.rotary_sections, cfg.rope_dim // 2).to(device))
 
         local_attn = rank_attn_layers(cfg, self.rank, self.world_size, mtp=True)
-        self.num_local_attn = kv_layer_slots(cfg, world_size=self.world_size, mtp=pool.mtp) if len(local_attn) > 0 else 0
+        self.num_local_attn = len(local_attn)
         attn_slot = {il: idx for idx, il in enumerate(local_attn)}
 
         self.fa2 = (

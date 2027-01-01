@@ -176,10 +176,11 @@ class PreparationConfig(BasePreparationConfig):
         if max_w <= 4:
             return base
         if self.speculative_fixed_width and str(self.parameters.dflash_dir).strip().lower() not in ("", "off", "none"):
-            # Fixed-width DFlash-2 with Early-Reject only needs w=1 (tail) and max_w (e.g. 8 = 4x2)!
+            # Fixed-width DFlash-2 with Early-Reject only needs w=1 (tail) and max_w (e.g. 10 = 5x2),
+            # saving ~100 MiB of Rank-0 graph memory for full 131K KV cache!
             return (1, max_w)
         # Sparse even widths so PP=3 verify micro-pipelining (2x2 for w=4, 3x2 for w=6) hits every multi-draft width!
-        return tuple(sorted({*(w for w in (1, 2, 4, 6, 8) if w <= max_w), max_w}))
+        return tuple(sorted({*(w for w in (1, 2, 4, 6, 8, 10, 12) if w <= max_w), max_w}))
 
     @property
     def speculative_shapes(self):

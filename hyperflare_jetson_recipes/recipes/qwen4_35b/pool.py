@@ -25,16 +25,13 @@ def rank_gdn_layers(config: Qwen4Config, rank: int, world_size: int, *, mtp: boo
     return tuple(i for i in owned if config.layer_types[i] == "linear_attention")
 
 
-def kv_layer_slots(config: Qwen4Config, *, world_size: int, mtp: bool = False) -> int:
-    """Uniform per-rank KV layer stride so all PP ranks share identical page_bytes (and VMM snapshot alias ranges)."""
-    return max(
-        1,
-        max(len(rank_attn_layers(config, r, world_size, mtp=mtp)) for r in range(world_size)),
-    )
+def kv_layer_slots(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False) -> int:
+    """Per-rank KV layer stride (helios rendezvous unions multi-host VMM snapshot alias ranges natively)."""
+    return max(1, len(rank_attn_layers(config, rank, world_size, mtp=mtp)))
 
 
 def page_specs(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False):
-    attn_slots = kv_layer_slots(config, world_size=world_size, mtp=mtp)
+    attn_slots = kv_layer_slots(config, rank=rank, world_size=world_size, mtp=mtp)
     layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim)
     yield "trunk_kv", (attn_slots * layer_bytes,)
     if mtp and rank == 0:
@@ -81,17 +78,7 @@ def _raw_continuation_regions(config: Qwen4Config, *, rank: int, world_size: int
 
 def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False) -> StateLayout:
     regions = _raw_continuation_regions(config, rank=rank, world_size=world_size, mtp=mtp)
-    layout = StateLayout.from_specs(regions)
-    if world_size > 1:
-        max_row_bytes = max(
-            StateLayout.from_specs(_raw_continuation_regions(config, rank=r, world_size=world_size, mtp=mtp)).row_bytes
-            for r in range(world_size)
-        )
-        if layout.row_bytes < max_row_bytes:
-            regions.append(("_pp_row_pad", (max_row_bytes - layout.row_bytes,), torch.uint8))
-            layout = StateLayout.from_specs(regions)
-            assert layout.row_bytes == max_row_bytes, f"pad mismatch: {layout.row_bytes} vs {max_row_bytes}"
-    return layout
+    return StateLayout.from_specs(regions)
 
 
 @dataclass(frozen=True)
