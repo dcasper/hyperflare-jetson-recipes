@@ -475,7 +475,7 @@ def _op_gdn_recurrent(
         D_K=head_k_dim,
         D_V=head_v_dim,
         BLOCK_V=block_v,
-        num_warps=4,
+        num_warps=2,
     )
 
 
@@ -644,6 +644,13 @@ def gdn_forward(
             )
         elif ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128 and qkv_mixed.shape[0] <= 8:
             op_gdn_recurrent_nonspec_cuda(
+                conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
+                cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
+                1.0 / math.sqrt(head_k_dim), float(eps),
+            )
+        elif ssm_state.dtype == torch.bfloat16 and head_k_dim == 128 and head_v_dim == 128 and state_indices.shape[0] == 1 and qkv_mixed.shape[0] >= 64:
+            from hyperflare_jetson_recipes.components.nvfp4_moe import qwen4_gdn_recurrent_bf16_prefill_cuda
+            qwen4_gdn_recurrent_bf16_prefill_cuda(
                 conv_out_buf, alpha, beta, dt_bias, ssm_a, ssm_state, gdn_out_buf,
                 cu_seqlens_q, state_indices, num_k_heads, num_v_heads,
                 1.0 / math.sqrt(head_k_dim), float(eps),

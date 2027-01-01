@@ -25,10 +25,18 @@ def rank_gdn_layers(config: Qwen4Config, rank: int, world_size: int, *, mtp: boo
     return tuple(i for i in owned if config.layer_types[i] == "linear_attention")
 
 
+def kv_layer_slots(config: Qwen4Config, *, world_size: int, mtp: bool = False) -> int:
+    """Uniform per-rank KV layer stride so all PP ranks share identical page_bytes (and VMM snapshot alias ranges)."""
+    return max(
+        1,
+        max(len(rank_attn_layers(config, r, world_size, mtp=mtp)) for r in range(world_size)),
+    )
+
+
 def page_specs(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False):
-    attn_count = len(rank_attn_layers(config, rank, world_size, mtp=mtp))
+    attn_slots = kv_layer_slots(config, world_size=world_size, mtp=mtp)
     layer_bytes = k4v8_layer_bytes(PAGE_TOKENS, config.num_kv_heads, config.head_dim)
-    yield "trunk_kv", (max(1, attn_count) * layer_bytes,)
+    yield "trunk_kv", (attn_slots * layer_bytes,)
     if mtp and rank == 0:
         yield "draft_kv", (layer_bytes,)
 
@@ -37,10 +45,11 @@ def page_bytes(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = F
     return sum(shape[0] for _, shape in page_specs(config, rank=rank, world_size=world_size, mtp=mtp))
 
 
-def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False) -> StateLayout:
+def _raw_continuation_regions(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False) -> list:
     regions = []
     conv_ch = config.gdn_conv_channels
     owned = owned_layers(rank, world_size, config.layers, mtp=mtp)
+    use_i8 = os.environ.get("QWEN4_GDN_STATE_INT8", "1") == "1" and config.ssm_head_dim == 128
     for idx in owned:
         if idx in config.ple_layers:
             regions.extend((
@@ -53,11 +62,9 @@ def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp:
             (
                 f"layer{idx}.recurrent",
                 (config.ssm_num_v_heads, config.ssm_head_dim + 8, config.ssm_head_dim)
-                if (os.environ.get("QWEN4_GDN_STATE_INT8", "0") == "1" and config.ssm_head_dim == 128)
+                if use_i8
                 else (config.ssm_num_v_heads, config.ssm_head_dim, config.ssm_head_dim),
-                torch.int8
-                if (os.environ.get("QWEN4_GDN_STATE_INT8", "0") == "1" and config.ssm_head_dim == 128)
-                else torch.bfloat16,
+                torch.int8 if use_i8 else torch.bfloat16,
             ),
         ))
     for name, shape in page_specs(config, rank=rank, world_size=world_size, mtp=mtp):
@@ -69,7 +76,22 @@ def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp:
     if mtp and rank == 0:
         regions.append(("last_hc", (config.hc_count * config.hidden,), torch.bfloat16))
     regions.append(("consumed_tokens", (1,), torch.int64))
-    return StateLayout.from_specs(regions)
+    return regions
+
+
+def continuation_layout(config: Qwen4Config, *, rank: int, world_size: int, mtp: bool = False) -> StateLayout:
+    regions = _raw_continuation_regions(config, rank=rank, world_size=world_size, mtp=mtp)
+    layout = StateLayout.from_specs(regions)
+    if world_size > 1:
+        max_row_bytes = max(
+            StateLayout.from_specs(_raw_continuation_regions(config, rank=r, world_size=world_size, mtp=mtp)).row_bytes
+            for r in range(world_size)
+        )
+        if layout.row_bytes < max_row_bytes:
+            regions.append(("_pp_row_pad", (max_row_bytes - layout.row_bytes,), torch.uint8))
+            layout = StateLayout.from_specs(regions)
+            assert layout.row_bytes == max_row_bytes, f"pad mismatch: {layout.row_bytes} vs {max_row_bytes}"
+    return layout
 
 
 @dataclass(frozen=True)

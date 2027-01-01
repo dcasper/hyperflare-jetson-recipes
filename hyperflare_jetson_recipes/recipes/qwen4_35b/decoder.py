@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import torch
 import torch.nn.functional as F
 
@@ -49,7 +50,7 @@ from hyperflare_jetson_recipes.components.runtime_helpers import rotary_position
 
 from .config import PAGE_TOKENS, Qwen4Config, owned_layers, rotary_axes
 from .disk_ple import DiskPLEState
-from .pool import ShardedQwen4Pool, rank_attn_layers
+from .pool import ShardedQwen4Pool, kv_layer_slots, rank_attn_layers
 from .weights import Qwen4LayerWeights, Qwen4Weights
 
 
@@ -208,7 +209,7 @@ class PreparedQwen4Decoder:
         )
 
         local_attn = rank_attn_layers(cfg, self.rank, self.world_size, mtp=pool.mtp)
-        self.num_local_attn = len(local_attn)
+        self.num_local_attn = kv_layer_slots(cfg, world_size=self.world_size, mtp=pool.mtp) if len(local_attn) > 0 else 0
         attn_slot = {il: idx for idx, il in enumerate(local_attn)}
 
         self.dflash_taps = tuple(sorted(int(t) for t in dflash_taps))
@@ -299,6 +300,12 @@ class PreparedQwen4Decoder:
         return mixed, inject
 
     @staticmethod
+    def _tap_fp8_bytes(n_taps: int, H: int) -> int:
+        if n_taps <= 0:
+            return 0
+        return (n_taps * H + n_taps * 4 + 15) & ~15
+
+    @staticmethod
     def _pack_hop_pkt(
         res_hc: torch.Tensor,
         upstream_taps: torch.Tensor | None,
@@ -307,14 +314,19 @@ class PreparedQwen4Decoder:
     ) -> torch.Tensor:
         fp8_pkt = qwen4_hc_pack_fp8(res_hc, d_active_m=d_active_m)
         M = int(fp8_pkt.shape[0])
-        parts: list[torch.Tensor] = [fp8_pkt]
+        H = int(res_hc.shape[2])
+        tap_tensors: list[torch.Tensor] = []
         if upstream_taps is not None:
-            parts.append(upstream_taps.contiguous().view(torch.uint8).reshape(M, -1))
+            tap_tensors.append(upstream_taps.contiguous().view(M, -1, H))
         if local_taps:
             for t in local_taps:
                 assert t is not None
-                parts.append(t.contiguous().view(torch.uint8).reshape(M, -1))
-        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1).contiguous()
+                tap_tensors.append(t.contiguous().view(M, 1, H))
+        if not tap_tensors:
+            return fp8_pkt
+        all_taps = tap_tensors[0] if len(tap_tensors) == 1 else torch.cat(tap_tensors, dim=1).contiguous()
+        tap_pkt = qwen4_hc_pack_fp8(all_taps, d_active_m=d_active_m)
+        return torch.cat((fp8_pkt, tap_pkt), dim=1).contiguous()
 
     @staticmethod
     def _unpack_hop_pkt(
@@ -329,10 +341,8 @@ class PreparedQwen4Decoder:
             return qwen4_hc_unpack_fp8(recv_pkt, hc, H, d_active_m=d_active_m), None
         M = int(recv_pkt.shape[0])
         res_hc = qwen4_hc_unpack_fp8(recv_pkt[:, :fp8_row_bytes].contiguous(), hc, H, d_active_m=d_active_m)
-        taps = recv_pkt[:, fp8_row_bytes:].contiguous().view(torch.bfloat16).reshape(M, n_in_taps * H)
-        if d_active_m is not None:
-            row_idx = torch.arange(M, device=taps.device, dtype=torch.int32)
-            taps = torch.where((row_idx < d_active_m[0])[:, None], taps, 0)
+        taps_3d = qwen4_hc_unpack_fp8(recv_pkt[:, fp8_row_bytes:].contiguous(), n_in_taps, H, d_active_m=d_active_m)
+        taps = taps_3d.reshape(M, n_in_taps * H)
         return res_hc, taps
 
     def _hc_head_mix(self, res_hc: torch.Tensor, d_active_m: torch.Tensor | None = None) -> torch.Tensor:
@@ -695,15 +705,186 @@ class PreparedQwen4Decoder:
             finished_taps: list[torch.Tensor | None] = [None] * n_chunks
             finished_live: list[torch.Tensor | None] = [None] * n_chunks
             W = self.world_size
-            out_row_bytes = fp8_row_bytes + self.out_taps * H * 2
-            in_row_bytes = fp8_row_bytes + self.in_taps * H * 2
+            out_row_bytes = fp8_row_bytes + self._tap_fp8_bytes(self.out_taps, H)
+            in_row_bytes = fp8_row_bytes + self._tap_fp8_bytes(self.in_taps, H)
             early_reject = (verify_chunk_fn is not None) or early_reject_peer
             alive = torch.ones((1,), dtype=torch.int32, device=self.device) if early_reject else None
             alive_send_buf = torch.zeros((4,), dtype=torch.int32, device=self.device) if early_reject else None
             alive_recv_buf = torch.zeros((4,), dtype=torch.int32, device=self.device) if early_reject else None
             peers = tuple(r for r in range(1, W))
 
-            for step in range(n_chunks + W - 1):
+            use_async_prefill = (is_prefill and not early_reject and W >= 2 and os.environ.get("QWEN4_ASYNC_PREFILL_TCP", "1") == "1")
+            if use_async_prefill:
+                seq_base = self.bridge.snapshot_seq()
+
+                def _run_prefill_chunk(ci_run: int, in_hc: torch.Tensor | None, in_taps: torch.Tensor | None) -> torch.Tensor:
+                    nonlocal ple_emb_all, ple_layer_idx_rec, ple_hist_cur
+                    s0, e0 = ci_run * M_c, (ci_run + 1) * M_c
+                    if self.rank == 0:
+                        assert self.weights.embed is not None
+                        emb_c = q4_0_embedding(
+                            self.weights.embed.qs, self.weights.embed.scales,
+                            m.token_ids[s0:e0].to(torch.int32).contiguous(),
+                            vocab_size=self.weights.embed.out_features, hidden_size=H,
+                        )
+                        emb_c = torch.where((positions_i32[s0:e0] >= 0)[:, None], emb_c, 0)
+                        cur_res = emb_c.unsqueeze(1).expand(M_c, hc, H).contiguous()
+                        del emb_c
+                    else:
+                        assert in_hc is not None
+                        cur_res = in_hc
+                    lc_c = lc_list[ci_run]
+                    cu_q_c = cu_q_list[ci_run]
+                    cseq_c = cseq_list[ci_run]
+                    slots_c = None if slots is None else slots[s0:e0].contiguous()
+                    cos_c = None if cos is None else cos[s0:e0].contiguous()
+                    sin_c = None if sin is None else sin[s0:e0].contiguous()
+                    if self.flashinfer_attn is not None:
+                        self.flashinfer_attn.plan_device(m.page_table, cseq_c, cu_q_c)
+                    local_tap_buf: list[torch.Tensor | None] | None = (
+                        [None] * len(self.local_taps) if self.local_taps else None
+                    )
+                    for pl in self.layers:
+                        if self.rank == 0 and self.disk_ple is not None and pl.w.index in cfg.ple_layers and pl.ple_key is not None:
+                            if ple_emb_all is None:
+                                self.disk_ple.wait_ready()
+                                ple_emb_all = torch.where(
+                                    (positions_i32 >= 0)[:, None], self.disk_ple.dequant_bf16(T), 0,
+                                )
+                            cur_res, conv_hists_c = self._apply_ple(
+                                pl, cur_res, ple_emb_all[s0:e0].contiguous(),
+                                state_rows_i64, lc_c.to(torch.int64),
+                                defer_commit=defer_ple_commit,
+                                hist_override=ple_hist_cur if defer_ple_commit else None,
+                            )
+                            if defer_ple_commit and conv_hists_c is not None:
+                                padded_c = conv_hists_c[0]
+                                ple_layer_idx_rec = pl.w.index
+                                if ci_run == 0:
+                                    ple_padded_parts.append(padded_c)
+                                else:
+                                    ple_padded_parts.append(padded_c[cfg.ple_hist_len :])
+                                ple_hist_cur = padded_c[M_c : M_c + cfg.ple_hist_len].contiguous()
+                        cur_res = self._run_layer(
+                            pl, cur_res,
+                            m=m, cu_q_i32=cu_q_c, state_rows_i32=state_rows_i32,
+                            kv_cache_u8=kv_cache_u8, cos=cos_c, sin=sin_c,
+                            slots=slots_c, cache_seqlens=cseq_c,
+                            d_active_m=lc_c, conv_out_buf=conv_out_buf, gdn_out_buf=gdn_out_buf,
+                            spec_records=spec_records,
+                            tap_out=local_tap_buf,
+                        )
+                    return self._pack_hop_pkt(
+                        cur_res, None if self.rank == 0 else in_taps, local_tap_buf,
+                        d_active_m=lc_c,
+                    )
+
+                def _finish_r0_chunk(ci_recv: int, recv_pkt: torch.Tensor) -> None:
+                    unpacked_hc, unpacked_taps = self._unpack_hop_pkt(
+                        recv_pkt, fp8_row_bytes, hc, H, self.in_taps,
+                        d_active_m=lc_list[ci_recv],
+                    )
+                    if return_all_hc:
+                        finished_hc[ci_recv] = unpacked_hc
+                    else:
+                        h_c = self._hc_head_mix(unpacked_hc, d_active_m=lc_list[ci_recv])
+                        live_c = (torch.arange(M_c, device=self.device, dtype=torch.int32) < lc_list[ci_recv][0])[:, None]
+                        finished_h[ci_recv] = torch.where(live_c, h_c, 0)
+                    if tap_chunk_fn is not None and unpacked_taps is not None:
+                        tap_chunk_fn(ci_recv, unpacked_taps)
+                    else:
+                        finished_taps[ci_recv] = unpacked_taps
+
+                if self.rank == 0:
+                    dst_next = 1
+                    src_last = W - 1
+                    r0_recvd = 0
+                    for ci in range(n_chunks):
+                        send_pkt = _run_prefill_chunk(ci, None, None)
+                        self.bridge.post_send_credit(
+                            send_pkt, dst_next,
+                            d_send_m=lc_list[ci], row_bytes=out_row_bytes,
+                            credit_peer=(dst_next if ci >= 2 else -1), credit_delta=2,
+                        )
+                        del send_pkt
+                        if ci >= W:
+                            ci_recv = r0_recvd
+                            r0_recvd += 1
+                            recv_pkt = torch.empty((M_c, in_row_bytes), dtype=torch.uint8, device=self.device)
+                            self.bridge.wait_recv_peer(
+                                recv_pkt, src_last, seq_base, ci_recv + 1,
+                                d_recv_m=lc_list[ci_recv], row_bytes=in_row_bytes,
+                            )
+                            _finish_r0_chunk(ci_recv, recv_pkt)
+                            del recv_pkt
+                    # Post credit acks for the final (W-1) chunks so last rank never overwrites
+                    # unread recv slots (ci = n_chunks-2, n_chunks-1) before R0 drains them.
+                    acks_posted = 0
+                    need_acks = max(0, min(W - 1, n_chunks - 2))
+                    if r0_recvd >= n_chunks - W and acks_posted < need_acks:
+                        self.bridge.post_send_credit(
+                            None, -1, credit_peer=dst_next, credit_delta=2,
+                        )
+                        acks_posted += 1
+                    while r0_recvd < n_chunks:
+                        ci_recv = r0_recvd
+                        r0_recvd += 1
+                        recv_pkt = torch.empty((M_c, in_row_bytes), dtype=torch.uint8, device=self.device)
+                        self.bridge.wait_recv_peer(
+                            recv_pkt, src_last, seq_base, ci_recv + 1,
+                            d_recv_m=lc_list[ci_recv], row_bytes=in_row_bytes,
+                        )
+                        _finish_r0_chunk(ci_recv, recv_pkt)
+                        del recv_pkt
+                        if acks_posted < need_acks:
+                            self.bridge.post_send_credit(
+                                None, -1, credit_peer=dst_next, credit_delta=2,
+                            )
+                            acks_posted += 1
+                    # Final drain barrier: notify peers R0 finished all chunks, wait for peer seq sync.
+                    self.bridge.post_send_credit(None, -1)
+                    final_off = n_chunks + acks_posted + 1
+                    for pr in range(1, W):
+                        self.bridge.wait_recv_peer(None, pr, seq_base, final_off)
+                else:
+                    src_prev = self.rank - 1
+                    dst_next = (self.rank + 1) % W
+                    need_acks = max(0, min(W - 1, n_chunks - 2))
+                    for ci in range(n_chunks):
+                        recv_pkt = torch.empty((M_c, in_row_bytes), dtype=torch.uint8, device=self.device)
+                        self.bridge.wait_recv_peer(
+                            recv_pkt, src_prev, seq_base, ci + 1,
+                            d_recv_m=lc_list[ci], row_bytes=in_row_bytes,
+                        )
+                        unpacked_hc, unpacked_taps = self._unpack_hop_pkt(
+                            recv_pkt, fp8_row_bytes, hc, H, self.in_taps,
+                            d_active_m=lc_list[ci],
+                        )
+                        del recv_pkt
+                        send_pkt = _run_prefill_chunk(ci, unpacked_hc, unpacked_taps)
+                        del unpacked_hc, unpacked_taps
+                        if self.rank < W - 1:
+                            c_peer = dst_next if ci >= 2 else -1
+                            c_delta = 2
+                        else:
+                            c_peer = dst_next if ci >= 2 else -1
+                            c_delta = -(W - 1)
+                        self.bridge.post_send_credit(
+                            send_pkt, dst_next,
+                            d_send_m=lc_list[ci], row_bytes=out_row_bytes,
+                            credit_peer=c_peer,
+                            credit_delta=c_delta,
+                        )
+                        del send_pkt
+                    final_off = n_chunks + need_acks + 1
+                    self.bridge.wait_recv_peer(None, 0, seq_base, final_off)
+                    sync_peer = (1 + (self.rank % (W - 1))) if W >= 3 else -1
+                    for ack_i in range(need_acks + 1):
+                        self.bridge.post_send_credit(None, -1)
+                        if sync_peer >= 0 and ack_i < need_acks:
+                            self.bridge.wait_recv_peer(None, sync_peer, seq_base, n_chunks + 1 + ack_i)
+
+            for step in ([] if use_async_prefill else range(n_chunks + W - 1)):
                 ci_run = step - self.rank
                 send_pkt: torch.Tensor | None = None
                 send_dst = -1
@@ -822,7 +1003,11 @@ class PreparedQwen4Decoder:
                         if return_all_hc:
                             finished_hc[ci_recv] = unpacked_hc
                         else:
-                            finished_h[ci_recv] = self._hc_head_mix(unpacked_hc)
+                            h_c = self._hc_head_mix(unpacked_hc, d_active_m=d_recv_m)
+                            if d_recv_m is not None:
+                                live_c = (torch.arange(M_c, device=self.device, dtype=torch.int32) < d_recv_m[0])[:, None]
+                                h_c = torch.where(live_c, h_c, 0)
+                            finished_h[ci_recv] = h_c
                         r0_recv_hc = unpacked_hc
                         if tap_chunk_fn is not None and unpacked_taps is not None:
                             tap_chunk_fn(ci_recv, unpacked_taps)
@@ -945,7 +1130,7 @@ class PreparedQwen4Decoder:
         for src in range(self.world_size - 1):
             dst = src + 1
             assert self.bridge is not None
-            hop_rb = fp8_row_bytes + self.rank_out_taps[src] * H * 2
+            hop_rb = fp8_row_bytes + self._tap_fp8_bytes(self.rank_out_taps[src], H)
             send_pkt = self._pack_hop_pkt(res_hc, upstream_taps, local_tap_buf) if self.rank == src else None
             recv_pkt = torch.empty((T, hop_rb), dtype=torch.uint8, device=self.device) if self.rank == dst else None
             self.bridge.send_recv(src, dst, send_pkt, recv_pkt, d_active_m=d_active_m, row_bytes=hop_rb)
@@ -974,7 +1159,7 @@ class PreparedQwen4Decoder:
         if self.weights.head_on_rank0:
             if self.world_size > 1:
                 assert self.bridge is not None
-                hop_rb = fp8_row_bytes + self.rank_out_taps[last_rank] * H * 2
+                hop_rb = fp8_row_bytes + self._tap_fp8_bytes(self.rank_out_taps[last_rank], H)
                 send_pkt = self._pack_hop_pkt(res_hc, upstream_taps, local_tap_buf) if self.rank == last_rank else None
                 recv_pkt = torch.empty((T, hop_rb), dtype=torch.uint8, device=self.device) if self.rank == 0 else None
                 self.bridge.send_recv(last_rank, 0, send_pkt, recv_pkt, d_active_m=d_active_m, row_bytes=hop_rb)

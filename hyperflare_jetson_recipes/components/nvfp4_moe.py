@@ -457,6 +457,34 @@ def qwen4_gdn_recurrent_i8_cuda(
     )
 
 
+def qwen4_gdn_recurrent_bf16_prefill_cuda(
+    conv_qkv: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_a: torch.Tensor,
+    ssm_state: torch.Tensor,
+    out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    state_indices: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    q_scale: float,
+    eps: float,
+) -> None:
+    M = int(conv_qkv.shape[0])
+    dev = conv_qkv.device
+    qn = torch.empty((M, int(num_k_heads), 128), dtype=torch.float32, device=dev)
+    kn = torch.empty((M, int(num_k_heads), 128), dtype=torch.float32, device=dev)
+    dec = torch.empty((M, int(num_v_heads)), dtype=torch.float32, device=dev)
+    bet = torch.empty((M, int(num_v_heads)), dtype=torch.float32, device=dev)
+    _nvfp4_ext().qwen4_gdn_recurrent_bf16_prefill_cuda(
+        conv_qkv, alpha, beta, dt_bias, ssm_a, ssm_state, out,
+        cu_seqlens_q, state_indices, qn, kn, dec, bet,
+        int(num_k_heads), int(num_v_heads), float(q_scale), float(eps),
+    )
+
+
 def qwen4_gdn_commit_recurrent_all_i8_cuda(
     backing: torch.Tensor,
     rec_k: torch.Tensor,

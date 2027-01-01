@@ -947,9 +947,9 @@ class PreparedQwen4DFlash2Round:
                 ),
                 dim=1,
             ).contiguous()
-            p_draft_all = (
-                draft_support_probs[0] * (draft_support_ids[0] == drafts[0, :, None])
-            ).sum(dim=1).contiguous()
+            p_draft_all = torch.where(
+                draft_support_ids[0] == drafts[0, :, None], draft_support_probs[0], 0.0
+            ).amax(dim=1).contiguous()
             lm_qs = self.target_decoder.lm_head.qs
             lm_sc = self.target_decoder.lm_head.scales
 
@@ -968,7 +968,7 @@ class PreparedQwen4DFlash2Round:
                     p_draft_all[2 * ci : 2 * ci + 2],
                     valid_draft[0, 2 * ci : 2 * ci + 2],
                     ver_seed, ver_off, params0, top_k_i32, gram_i32, t_lengths[:1],
-                    alive_i32, ci, 0.75,
+                    alive_i32, ci, 0.50,
                 )
 
             sample_hidden, logits, aux_taps, ple_deferred = self.target_decoder(

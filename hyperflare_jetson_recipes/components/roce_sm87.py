@@ -184,6 +184,63 @@ class SM87PPBridge:
             r_bytes, int(row_bytes), self.spin_limit,
         )
 
+
+    def snapshot_seq(self) -> torch.Tensor:
+        """Capture current d_seq into a 1-element int64 tensor for async peer-wait offsets."""
+        ext = _roce_sm87_ext()
+        base = torch.empty((1,), dtype=torch.int64, device=self.d_seq.device)
+        ext.pp_snapshot_seq(self.d_seq, base)
+        return base
+
+    def post_send_credit(
+        self,
+        send_tensor: torch.Tensor | None,
+        dst_rank: int,
+        *,
+        d_send_m: torch.Tensor | None = None,
+        row_bytes: int = 0,
+        credit_peer: int = -1,
+        credit_delta: int = 2,
+    ) -> None:
+        """Credit-gated non-blocking send post: waits only if reusing a slot peer hasn't cleared."""
+        ext = _roce_sm87_ext()
+        s_t = send_tensor.contiguous() if (send_tensor is not None and dst_rank >= 0) else None
+        s_bytes = int(s_t.nbytes) if s_t is not None else 16
+        if s_bytes % 16 != 0 or s_bytes > self.slot_bytes:
+            raise ValueError(f"SM87PPBridge post_send_credit invalid size {s_bytes} (slot_bytes={self.slot_bytes})")
+        dst_mask = (1 << int(dst_rank)) if (s_t is not None and int(dst_rank) != self.rank) else 0
+        ext.pp_post_send_credit(
+            s_t, self.region_ptr, self.d_seq,
+            d_send_m if s_t is not None else None,
+            self.send_off, self.flag_off, self.ctrl_off, self.slot_bytes, self.n_rails,
+            s_bytes, int(row_bytes), int(dst_mask), int(credit_peer), int(credit_delta),
+            self.spin_limit,
+        )
+
+    def wait_recv_peer(
+        self,
+        recv_tensor: torch.Tensor | None,
+        src_rank: int,
+        seq_base: torch.Tensor,
+        seq_offset: int,
+        *,
+        d_recv_m: torch.Tensor | None = None,
+        row_bytes: int = 0,
+    ) -> None:
+        """Single-peer wait at (seq_base + seq_offset) and copy recv payload."""
+        ext = _roce_sm87_ext()
+        r_t = recv_tensor if (recv_tensor is not None and src_rank >= 0) else None
+        r_bytes = int(r_t.nbytes) if r_t is not None else 0
+        if r_bytes % 16 != 0 or r_bytes > self.slot_bytes:
+            raise ValueError(f"SM87PPBridge wait_recv_peer invalid size {r_bytes} (slot_bytes={self.slot_bytes})")
+        ext.pp_wait_recv_peer(
+            r_t, self.region_ptr, seq_base, int(seq_offset),
+            d_recv_m if r_t is not None else None,
+            self.recv_off, self.flag_off, self.ctrl_off, self.slot_bytes,
+            int(src_rank), self.n_rails,
+            r_bytes, int(row_bytes), self.spin_limit,
+        )
+
     def broadcast_from_root(
         self,
         send_tensor: torch.Tensor | None,
