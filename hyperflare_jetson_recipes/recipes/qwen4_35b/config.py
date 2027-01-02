@@ -15,6 +15,24 @@ PAGE_TOKENS = 128
 
 
 @dataclass(frozen=True)
+class Qwen4VisionConfig:
+    depth: int
+    hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    head_dim: int
+    patch_size: int
+    spatial_merge_size: int
+    temporal_patch_size: int
+    in_channels: int
+    num_position_embeddings: int
+    out_hidden_size: int
+    image_token_id: int
+    video_token_id: int
+    eps: float = 1e-6
+
+
+@dataclass(frozen=True)
 class Qwen4Config:
     name: str
     architecture: str
@@ -63,6 +81,7 @@ class Qwen4Config:
     ple_head_vocab_sizes: tuple[int, ...]
     # Tokenizer / stop
     eos_token_id: int
+    vision: Qwen4VisionConfig | None = None
 
     @property
     def gdn_conv_channels(self) -> int:
@@ -394,6 +413,26 @@ def _load_safetensors_config(snapshot: Path, source) -> Qwen4Config:
         ple_head_offsets=ple_offsets,
         ple_head_vocab_sizes=ple_vocab_sizes,
         eos_token_id=eos_token_id,
+        vision=(
+            Qwen4VisionConfig(
+                depth=int(vc["depth"]),
+                hidden_size=int(vc["hidden_size"]),
+                intermediate_size=int(vc["intermediate_size"]),
+                num_heads=int(vc["num_heads"]),
+                head_dim=int(vc["hidden_size"]) // int(vc["num_heads"]),
+                patch_size=int(vc.get("patch_size", 16)),
+                spatial_merge_size=int(vc.get("spatial_merge_size", 2)),
+                temporal_patch_size=int(vc.get("temporal_patch_size", 2)),
+                in_channels=int(vc.get("in_channels", 3)),
+                num_position_embeddings=int(vc.get("num_position_embeddings", 2304)),
+                out_hidden_size=int(vc.get("out_hidden_size", hidden)),
+                image_token_id=int(raw_cfg.get("image_token_id", 248056)),
+                video_token_id=int(raw_cfg.get("video_token_id", 248057)),
+                eps=1e-6,
+            )
+            if (isinstance((vc := raw_cfg.get("vision_config")), dict) and "model.visual.patch_embed.proj.weight" in wm)
+            else None
+        ),
     )
 
 

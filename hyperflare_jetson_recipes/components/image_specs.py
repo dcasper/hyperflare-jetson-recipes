@@ -73,3 +73,35 @@ INKLING2_IMAGE_SPEC = ImageProcessorSpec(
     },
     default_preprocessor="processor_config.json",
 )
+
+QWEN4_IMAGE_SPEC = ImageProcessorSpec(
+    profile="qwen",
+    label="",
+    image_processor_fields={
+        "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3,
+        "processor_class": "Qwen4VLProcessor",
+        "image_processor_type": "Qwen2VLImageProcessorFast",
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+    },
+    image_processor_optional_fields={
+        "resample": 3,
+        "rescale_factor": 1 / 255,
+        "do_resize": True,
+        "do_rescale": True,
+        "do_normalize": True,
+        "do_convert_rgb": True,
+    },
+    size_fields={"shortest_edge": 65536, "longest_edge": 16777216},
+    model_fields={"model_type": "qwen4_moe"},
+    vision_fields={
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "in_channels": 3,
+        "num_position_embeddings": 2304,
+    },
+    extract=_extract_qwen,
+)

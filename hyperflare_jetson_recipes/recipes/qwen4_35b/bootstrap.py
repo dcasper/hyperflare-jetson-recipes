@@ -25,6 +25,7 @@ from ignition.components.capacity import (
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.parameters import ParameterContext, ParameterScope, RecipeParameters, param
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_stream, capture_forwards
@@ -39,6 +40,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_jetson_recipes.components.fa2_sm87 import FA2SM87Workspace
+from hyperflare_jetson_recipes.components.image_specs import QWEN4_IMAGE_SPEC
 from hyperflare_jetson_recipes.components.nvfp4_moe import NVFP4Workspace
 from hyperflare_jetson_recipes.components.ptq1_0_linear import PTQ1Workspace
 from hyperflare_jetson_recipes.components.roce_sm87 import SM87PPBridge
@@ -48,6 +50,8 @@ from hyperflare_jetson_recipes.components.runtime_helpers import (
     PreparedGeneration,
     PreparedMaintenance,
     PreparedResume,
+    RotaryBatchInputs,
+    RotaryMTPBatchInputs,
     SingleTableBatchInputs,
     _JetsonPreparedSampling,
 )
@@ -82,6 +86,14 @@ from .pipespec import (
     PreparedQwen4PipeSpecTick,
 )
 from .pool import ShardedQwen4Pool, continuation_layout, page_bytes
+from .vision import (
+    FEATURES as VISION_FEATURES,
+    PATCH_CAPACITIES as VISION_PATCH_CAPACITIES,
+    PATCHES as VISION_PATCHES,
+    PreparedQwen4Vision,
+    PreparedQwen4VisionGeneration,
+    VisionInputs,
+)
 from .weights import Qwen4Weights
 
 
@@ -293,7 +305,10 @@ def prepare(
         default_qm = qm_req
         quant_mode_by_layer = {i: default_qm for i in range(cfg.layers)}
 
-    spec_tag = "+dflash2" if dflash_enabled else ("+mtp" if mtp_enabled else "")
+    vision_enabled = bool(config.image_concurrency > 0 and cfg.vision is not None)
+    image_slots = config.image_concurrency if vision_enabled else 0
+    vision_patches = VISION_PATCH_CAPACITIES if vision_enabled else ()
+    spec_tag = ("+dflash2" if dflash_enabled else ("+mtp" if mtp_enabled else "")) + ("+vision" if vision_enabled else "")
     with phase(progress, f"Load Qwen4-35B-A3B ({default_qm}{spec_tag}) rank {rank}/{world_size} weights"), transient_ctx():
         mtp_src_raw = str(config.parameters.mtp_source).strip()
         mtp_source_path = None if mtp_src_raw.lower() in ("", "auto", "off", "none") else Path(mtp_src_raw)
@@ -306,6 +321,7 @@ def prepare(
             head_on_rank0=True if spec_enabled else False,
             dflash_dir=dflash_dir_path,
             mtp_source=mtp_source_path,
+            load_vision=vision_enabled,
         )
         torch.cuda.synchronize(device)
     if mtp_enabled and rank == 0 and weights.mtp is None:
@@ -398,8 +414,27 @@ def prepare(
         )
         requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
         max_tokens = max(config.prefill_chunk_size, slots, max_spec_tokens)
-        inputs_cls = BatchInputs if mtp_enabled else SingleTableBatchInputs
+        if vision_enabled:
+            inputs_cls = RotaryMTPBatchInputs if mtp_enabled else RotaryBatchInputs
+        else:
+            inputs_cls = BatchInputs if mtp_enabled else SingleTableBatchInputs
         inputs = inputs_cls.allocate(max_tokens, blocks, device, capacity=slots)
+        vision_inputs = VisionInputs.allocate(device, persistent_pixels=(rank == 0)) if vision_enabled else None
+        vision_prefill = PrefillVisionInputs.allocate(max_tokens, device) if vision_enabled else None
+        vision_state = (
+            VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=cfg.vision.image_token_id,
+                video_token=cfg.vision.video_token_id,
+                features=VISION_FEATURES,
+                hidden=cfg.hidden,
+                image_slots=image_slots,
+            )
+            if (vision_enabled and rank == 0 and cfg.vision is not None)
+            else None
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=cfg.vocab_size, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + completion_tokens), device=device)
@@ -453,11 +488,12 @@ def prepare(
         if core_storage is not None:
             core_storage.seal_low_window()
 
-        ws_tokens = max(min(config.prefill_chunk_size, 512), slots, max_spec_tokens)
+        ws_tokens = max(min(config.prefill_chunk_size, 512), slots, max_spec_tokens, 512 if vision_enabled else 0)
         q4_ws = PTQ1Workspace(
             device,
             max_tokens=max(ws_tokens * cfg.hc_count, ws_tokens),
             max_k=max(
+                4608 if vision_enabled else 0,
                 cfg.hidden * cfg.hc_count,
                 cfg.num_heads * cfg.head_dim,
                 cfg.ssm_inner_size,
@@ -488,7 +524,10 @@ def prepare(
         "pipespec": pipespec_enabled,
         "spec_shapes": list(spec_shapes),
         "prefill_chunk_size": config.prefill_chunk_size,
-        "contract": f"qwen4_35b.sm87.pp{world_size}.v5",
+        "vision_slots": image_slots,
+        "vision_patches": VISION_PATCHES if vision_enabled else 0,
+        "vision_features": VISION_FEATURES if vision_enabled else 0,
+        "contract": f"qwen4_35b.sm87.pp{world_size}.v6",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
@@ -518,6 +557,7 @@ def prepare(
         **completion.buffers(),
         **({} if disk_ple is None else disk_ple.buffers()),
         **({} if pipe_state is None else pipe_state.buffers()),
+        **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
     )
 
     if config.prefill_chunk_size >= 1024:
@@ -529,7 +569,8 @@ def prepare(
     batch_sizes = batch_capacities(config.max_active)
     forwards, signatures = {}, {}
     forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-    decode_inputs = tuple(f for f in forward_inputs if f != "token_ids")
+    decode_inputs = tuple(f for f in forward_inputs if f not in ("token_ids", "prefill_positions"))
+    prefill_vision_fields = tuple(vision_prefill.buffers()) if vision_enabled else ()
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
     graph_modes = (True,) if (spec_enabled and config.mtp_only) else ((True, False) if spec_enabled else (False,))
 
@@ -537,7 +578,9 @@ def prepare(
         len(graph_modes) * (len(prefill_sizes) + len(batch_sizes) * 4)
         + (len(batch_sizes) if False in graph_modes else 0)
         + len(spec_shapes)
+        + len(vision_patches)
     )
+    vision_owners: list[PreparedQwen4Vision] = []
     with phase(progress, f"Construct Qwen4 PP={world_size} graph catalog", total=total_graphs) as stage:
         def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False):
             forwards[name] = forward
@@ -551,7 +594,7 @@ def prepare(
         )
         for enabled in graph_modes:
             suffix = "-no-mtp" if (spec_enabled and not enabled) else ""
-            mode_prefill_inputs = tuple(f for f in forward_inputs if (enabled and mtp_enabled) or f != "draft_page_tables")
+            mode_prefill_inputs = tuple(f for f in (*forward_inputs, *prefill_vision_fields) if (enabled and mtp_enabled) or f != "draft_page_tables")
             mode_decode_inputs = tuple(f for f in decode_inputs if (enabled and mtp_enabled) or f != "draft_page_tables")
 
             for capacity in prefill_sizes:
@@ -560,8 +603,12 @@ def prepare(
                     mode="prefill", q4_ws=q4_ws, nv_ws=nv_ws, fi_ws=fi_ws, device=device,
                     disk_ple=disk_ple, sequence=sequence, logits_dtype=torch.bfloat16,
                     dflash_taps=dflash_taps if (enabled and dflash_enabled) else (),
+                    vision_state=vision_state,
                 )
-                batch = PreparedBatch(inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool)
+                batch = PreparedBatch(
+                    inputs, requests, rows=1, tokens=capacity, mode="prefill", pool=pool,
+                    validate_prefill=None if vision_state is None else vision_state.validate_prefill,
+                )
                 if rank == 0:
                     gen = PreparedGeneration(
                         decoder, batch, completion, frame, sequence,
@@ -625,6 +672,34 @@ def prepare(
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     draft_field = ("draft_page_tables",) if (enabled and mtp_enabled) else ()
                     add(f"{mode}{capacity}{suffix}", maint, mode, capacity, 1, (*fields, "page_tables", *draft_field, *commands.buffers()), enabled=enabled)
+
+        if vision_enabled:
+            assert cfg.vision is not None and weights.vision is not None and vision_inputs is not None and vision_prefill is not None
+            vision_fields = (*vision_inputs.buffers(), "vision_feature_slot")
+            for capacity in reversed(vision_patches):
+                encoder = PreparedQwen4Vision(
+                    cfg.vision,
+                    weights.vision,
+                    bridge,
+                    capacity=capacity,
+                    q4_ws=q4_ws,
+                    fi_ws=fi_ws,
+                    device=device,
+                )
+                vision_owners.append(encoder)
+                vgen = PreparedQwen4VisionGeneration(
+                    encoder,
+                    vision_inputs,
+                    requests,
+                    vision_prefill.vision_feature_slot,
+                    feature_capacity=VISION_FEATURES,
+                    image_slots=image_slots,
+                    state=vision_state,
+                    completion=completion if rank == 0 else None,
+                    frame=frame if rank == 0 else None,
+                    sequence=sequence if rank == 0 else None,
+                )
+                add(f"vision{capacity}", vgen, "vision", 1, capacity, vision_fields, enabled=None)
 
         if spec_enabled:
             for b, w in sorted(spec_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
@@ -764,6 +839,11 @@ def prepare(
                 src_f = src_tok / fname
                 if src_f.is_file():
                     shutil.copy2(src_f, asset_dir / fname)
+            if vision_enabled:
+                for fname in ("config.json", "preprocessor_config.json"):
+                    src_f = snapshot / fname
+                    if src_f.is_file():
+                        shutil.copy2(src_f, asset_dir / fname)
             for key, fname in (("tokenizer", "tokenizer.json"), ("chat_template", "chat_template.jinja")):
                 dst_f = asset_dir / fname
                 if dst_f.is_file():
@@ -787,7 +867,7 @@ def prepare(
                     "path": str(tpl_file),
                     "sha256": hashlib.sha256(tpl_file.read_bytes()).hexdigest(),
                 }
-        frontend_cfg = prepare_frontend(asset_dir, eos_token_ids=[cfg.eos_token_id])
+        frontend_cfg = prepare_frontend(asset_dir, eos_token_ids=[cfg.eos_token_id], image_spec=QWEN4_IMAGE_SPEC if vision_enabled else None)
     else:
         assets_map = {}
         frontend_cfg = {}
@@ -812,6 +892,7 @@ def prepare(
             draft_lag=1 if mtp_enabled else (0 if dflash_enabled else None),
             embedding_tables=() if disk_ple is None else disk_ple.table_indices,
             enable_prefix_boundary=not dflash_enabled,
+            image_slots=image_slots,
         ),
     )
 
@@ -849,7 +930,8 @@ def prepare(
         headroom_bytes=config.headroom_bytes,
         tuning=tuning,
         compiled_decoder=False,
-        vision_enabled=False,
+        vision_enabled=vision_enabled,
+        **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
     )
 
     scratch_zero_tensors = [
@@ -860,8 +942,10 @@ def prepare(
         *([] if disk_ple is None else [disk_ple.staged_weights]),
         *([] if pipe_state is None else pipe_state.scratch_tensors()),
         *([] if dflash_kv_state is None else dflash_kv_state.scratch_tensors()),
+        *[t for enc in vision_owners for t in enc.scratch_tensors()],
+        *([] if vision_state is None else [vision_state.arena]),
     ]
-    rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash")
+    rebuild_components = ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash") + (("vision",) if vision_enabled else ())
 
     return PreparedModel(
         rebuild_weights=declare_weights(weights, components=rebuild_components, layers=("layers",)),

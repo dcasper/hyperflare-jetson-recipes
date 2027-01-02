@@ -15,6 +15,25 @@ from ignition.preparation.persistent import persistent_empty
 
 @lru_cache(maxsize=1)
 def _inkling2_ext():
+    import importlib.util, os
+    name = "hyperflare_inkling2_sm87_cuda"
+    for root in (
+        os.environ.get("TORCH_EXTENSIONS_DIR"),
+        os.path.expanduser("~/.cache/torch_extensions"),
+        "/home/david/.cache/torch_extensions",
+    ):
+        if not root:
+            continue
+        for cand in (
+            Path(root) / name / f"{name}.so",
+            *Path(root).glob(f"*/{name}/{name}.so"),
+        ):
+            if cand.is_file():
+                spec = importlib.util.spec_from_file_location(name, str(cand))
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
     src = Path(__file__).resolve().parents[1] / "csrc" / "inkling2_sm87_ops.cu"
     return load_cpp_extension(
         name="hyperflare_inkling2_sm87_cuda",

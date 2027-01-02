@@ -31,6 +31,7 @@ from hyperflare_jetson_recipes.recipes.inkling2_mini.weights import (
 
 if TYPE_CHECKING:
     from .dflash2 import Qwen4DFlash2Weights
+    from .vision import Qwen4VisionWeights
 
 from .config import (
     Qwen4Config,
@@ -686,7 +687,7 @@ class Qwen4LayerWeights:
 
 
 @weight_container((
-    "embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "layers",
+    "embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "vision", "layers",
 ))
 @dataclass
 class Qwen4Weights:
@@ -702,6 +703,7 @@ class Qwen4Weights:
     layers: tuple[Qwen4LayerWeights, ...]
     head_on_rank0: bool = False
     dflash: Qwen4DFlash2Weights | None = None
+    vision: Qwen4VisionWeights | None = None
 
     @property
     def allocated_bytes(self) -> int:
@@ -719,7 +721,7 @@ class Qwen4Weights:
             return 0
         return sum(
             _sz(getattr(self, f))
-            for f in ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "layers")
+            for f in ("embed", "hc_head_norm", "hc_head_down", "hc_head_up", "lm_head", "mtp", "dflash", "vision", "layers")
         )
 
     @classmethod
@@ -736,6 +738,7 @@ class Qwen4Weights:
         head_on_rank0: bool | None = None,
         dflash_dir: Path | None = None,
         mtp_source: Path | None = None,
+        load_vision: bool = False,
     ) -> Qwen4Weights:
         cfg = load_config(snapshot)
         owned = owned_layers(rank, world_size, cfg.layers, mtp=load_mtp)
@@ -756,6 +759,7 @@ class Qwen4Weights:
                 load_mtp=load_mtp, mtp_quant_mode=mtp_quant_mode,
                 dflash_dir=dflash_dir,
                 mtp_source=mtp_source,
+                load_vision=load_vision,
             )
 
         with GGUFStreamReader(snapshot) as reader:
@@ -962,6 +966,7 @@ class Qwen4Weights:
             layers=tuple(layers),
             head_on_rank0=head_on_rank0,
             dflash=dflash,
+            vision=None,
         )
 
 
@@ -982,6 +987,7 @@ class Qwen4Weights:
         mtp_quant_mode: str,
         dflash_dir: Path | None,
         mtp_source: Path | None = None,
+        load_vision: bool = False,
     ) -> Qwen4Weights:
         H = cfg.hidden
         pidx = _gdn_v_perm(cfg)
@@ -1287,6 +1293,15 @@ class Qwen4Weights:
                 )
                 torch.cuda.empty_cache()
 
+        vision = None
+        if load_vision and cfg.vision is not None:
+            from .vision import load_qwen4_vision_weights
+            with SafetensorsStreamReader(snapshot) as vreader:
+                vision = load_qwen4_vision_weights(
+                    vreader, cfg.vision, rank=rank, world_size=world_size, device=device,
+                )
+            torch.cuda.empty_cache()
+
         dflash = None
         if dflash_dir is not None and rank == 0:
             from .dflash2 import load_qwen4_dflash2_weights
@@ -1306,4 +1321,5 @@ class Qwen4Weights:
             layers=tuple(layers),
             head_on_rank0=head_on_rank0,
             dflash=dflash,
+            vision=vision,
         )

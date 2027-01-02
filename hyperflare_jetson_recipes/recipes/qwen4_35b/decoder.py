@@ -157,6 +157,19 @@ class _PreparedQwen4Layer:
         self.sh_down = mk_q4(lw.sh_down)
 
 
+def _inject_vision_slice(vision_state, emb: torch.Tensor, s0: int, e0: int) -> None:
+    index = vision_state.prefill.vision_token_indices[s0:e0]
+    slot = vision_state.feature_slot.long().clamp(0, vision_state.arena.shape[0] - 1)
+    indices = index.long().clamp(0, vision_state.arena.shape[1] - 1)
+    visual = (
+        (index >= 0)
+        & (index < vision_state.arena.shape[1])
+        & (vision_state.feature_slot >= 0)
+        & (vision_state.feature_slot < vision_state.arena.shape[0])
+    )
+    emb.copy_(torch.where(visual[:, None], vision_state.arena[slot, indices], emb))
+
+
 class PreparedQwen4Decoder:
     """Pipeline-parallel SM87 Qwen4-35B-A3B decoder (PP=1, PP=2, or PP=3 over SM87PPBridge)."""
 
@@ -178,6 +191,7 @@ class PreparedQwen4Decoder:
         sequence: torch.Tensor | None = None,
         logits_dtype: torch.dtype = torch.bfloat16,
         dflash_taps: tuple[int, ...] = (),
+        vision_state=None,
     ):
         self.weights = weights
         self.config: Qwen4Config = weights.config
@@ -192,6 +206,7 @@ class PreparedQwen4Decoder:
         self.mode = mode
         self.device = device
         self.logits_dtype = logits_dtype
+        self.vision_state = vision_state
 
         cfg = self.config
         inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.rope_dim, 2, dtype=torch.float32) / cfg.rope_dim))
@@ -809,6 +824,8 @@ class PreparedQwen4Decoder:
                             m.token_ids[s0:e0].to(torch.int32).contiguous(),
                             vocab_size=self.weights.embed.out_features, hidden_size=H,
                         )
+                        if self.vision_state is not None:
+                            _inject_vision_slice(self.vision_state, emb_c, s0, e0)
                         emb_c = torch.where((positions_i32[s0:e0] >= 0)[:, None], emb_c, 0)
                         cur_res = emb_c.unsqueeze(1).expand(M_c, hc, H).contiguous()
                         del emb_c
@@ -990,6 +1007,8 @@ class PreparedQwen4Decoder:
                             m.token_ids[s0:e0].to(torch.int32).contiguous(),
                             vocab_size=self.weights.embed.out_features, hidden_size=H,
                         )
+                        if self.vision_state is not None:
+                            _inject_vision_slice(self.vision_state, emb_c, s0, e0)
                         emb_c = torch.where((positions_i32[s0:e0] >= 0)[:, None], emb_c, 0)
                         cur_res = emb_c.unsqueeze(1).expand(M_c, hc, H).contiguous()
                         del emb_c
@@ -1294,6 +1313,8 @@ class PreparedQwen4Decoder:
                 m.token_ids.to(torch.int32),
                 vocab_size=self.weights.embed.out_features, hidden_size=H,
             )
+            if self.vision_state is not None:
+                _inject_vision_slice(self.vision_state, emb, 0, T)
             emb = torch.where((positions_i32 >= 0)[:, None], emb, 0)
             res_hc = emb.unsqueeze(1).expand(T, hc, H).contiguous()
             for pl in self.layers:

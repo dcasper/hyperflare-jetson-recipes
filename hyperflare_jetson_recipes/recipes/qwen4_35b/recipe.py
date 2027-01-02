@@ -10,12 +10,13 @@ import os
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
-from ignition.parameters import SpeculationParameters
+from ignition.parameters import SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 from ignition.preparation.rank_group import prepare_group
 
 from .bootstrap import PreparationConfig, Qwen4Parameters, prepare as prepare_model
 from .config import PAGE_TOKENS
+from .vision import FEATURES, PATCHES
 
 SAMPLING_DEFAULTS = SamplingDefaults(
     temperature=0.6,
@@ -69,6 +70,8 @@ def usage(prepared):
 _ROW_BYTES = 24_000_000
 _PAGE_BYTES = 520_000
 _PAGE_BYTES_MTP = 650_000
+_VISION_SLOT_BYTES = FEATURES * 2048 * 2
+_VISION_BYTES = 128_000_000 + PATCHES * (1536 * 4 + 64)
 
 RECIPE = Recipe(
     name="qwen4_35b",
@@ -115,15 +118,16 @@ RECIPE = Recipe(
         max_concurrency_limit=2,
         prefill_chunk=256,
         speculation=SpeculationParameters(draft_tokens=3, max_draft_tokens=11, token_capacity=18, mtp_only=True),
+        vision=VisionParameters(separable_encoder=True),
     ),
     verification_rows=0,
     benchmark_world_sizes=(2, 3),
     ranks=MappingProxyType({
-        2: RankCosts(_ROW_BYTES, _PAGE_BYTES_MTP, 128 << 20),
-        3: RankCosts(_ROW_BYTES, _PAGE_BYTES_MTP, 128 << 20),
+        2: RankCosts(_ROW_BYTES, _PAGE_BYTES_MTP, 128 << 20, vision_bytes=_VISION_BYTES, vision_slot_bytes=_VISION_SLOT_BYTES),
+        3: RankCosts(_ROW_BYTES, _PAGE_BYTES_MTP, 128 << 20, vision_bytes=_VISION_BYTES, vision_slot_bytes=_VISION_SLOT_BYTES),
     }),
     plain_ranks=MappingProxyType({
-        2: RankCosts(_ROW_BYTES, _PAGE_BYTES, 128 << 20),
-        3: RankCosts(_ROW_BYTES, _PAGE_BYTES, 128 << 20),
+        2: RankCosts(_ROW_BYTES, _PAGE_BYTES, 128 << 20, vision_bytes=_VISION_BYTES, vision_slot_bytes=_VISION_SLOT_BYTES),
+        3: RankCosts(_ROW_BYTES, _PAGE_BYTES, 128 << 20, vision_bytes=_VISION_BYTES, vision_slot_bytes=_VISION_SLOT_BYTES),
     }),
 )
