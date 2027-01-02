@@ -419,7 +419,16 @@ def prepare(
         else:
             inputs_cls = BatchInputs if mtp_enabled else SingleTableBatchInputs
         inputs = inputs_cls.allocate(max_tokens, blocks, device, capacity=slots)
-        vision_inputs = VisionInputs.allocate(device, persistent_pixels=(rank == 0)) if vision_enabled else None
+        has_vision_pixels = (rank == 0) if world_size == 1 else (rank == 1)
+        vision_inputs = (
+            VisionInputs.allocate(
+                device,
+                allocate_pixels=has_vision_pixels,
+                persistent_pixels=has_vision_pixels,
+            )
+            if vision_enabled
+            else None
+        )
         vision_prefill = PrefillVisionInputs.allocate(max_tokens, device) if vision_enabled else None
         vision_state = (
             VisionState(
@@ -527,7 +536,7 @@ def prepare(
         "vision_slots": image_slots,
         "vision_patches": VISION_PATCHES if vision_enabled else 0,
         "vision_features": VISION_FEATURES if vision_enabled else 0,
-        "contract": f"qwen4_35b.sm87.pp{world_size}.v6",
+        "contract": f"qwen4_35b.sm87.pp{world_size}.v7",
     }
     identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
@@ -544,6 +553,8 @@ def prepare(
     )
     session.__enter__()
 
+    vis_input_bufs = {} if not vision_enabled else vision_inputs.buffers()
+    vis_pixel_buf = vis_input_bufs.pop("vision_pixel_values", None)
     buffers = dict(
         inputs.buffers(),
         **commands.buffers(),
@@ -557,7 +568,10 @@ def prepare(
         **completion.buffers(),
         **({} if disk_ple is None else disk_ple.buffers()),
         **({} if pipe_state is None else pipe_state.buffers()),
-        **({} if not vision_enabled else {**vision_inputs.buffers(), **vision_prefill.buffers()}),
+        **vis_input_bufs,
+        **({} if not vision_enabled else vision_prefill.buffers()),
+        # Keep rank-local vision_pixel_values LAST so all shared input host_offsets match across ranks!
+        **({} if vis_pixel_buf is None else {"vision_pixel_values": vis_pixel_buf}),
     )
 
     if config.prefill_chunk_size >= 1024:

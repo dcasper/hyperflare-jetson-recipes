@@ -61,9 +61,9 @@ def prepare_contract(
         raise ValueError("vision graphs require the image frontend and feature storage")
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
     if vision:
-        inputs["vision"] = c.vision_inputs(
-            {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
-        )
+        vis_fields = {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
+        vis_fields.add("vision_pixel_values")
+        inputs["vision"] = c.vision_inputs(vis_fields)
     if "decode" in inputs:
         inputs["decode"].pop("token_ids", None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
@@ -90,6 +90,10 @@ def prepare_contract(
         embedding_tables=embedding_tables,
     )
     if vision:
+        pixel_binding = inputs["vision"]["vision_pixel_values"]
+        for g in graphs:
+            if g["kind"] == p.VISION and not any(v["buffer"] == "vision_pixel_values" for v in g["inputs"]):
+                g["inputs"].append(dict(pixel_binding))
         prefill_kinds = (p.PREFILL, p.SCORED_PREFILL) + (
             (p.TERMINAL_PREFILL,) if hasattr(p, "TERMINAL_PREFILL") else ()
         )

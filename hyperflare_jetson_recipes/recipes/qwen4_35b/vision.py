@@ -51,15 +51,14 @@ def vision_owned_blocks(rank: int, world_size: int, depth: int = 27) -> tuple[in
     if world_size == 2:
         return () if rank == 0 else tuple(range(depth))
     if world_size == 3:
-        # Balanced for 6,528 MiB persistent VA cap: R0=patch+pos+2L (~25 MiB), R1=13L (~106 MiB), R2=12L+merger (~115 MiB).
-        r0_n = min(2, depth)
-        rem = depth - r0_n
-        r1_n = (rem + 1) // 2  # 13
+        # Rank 0 owns 0 ViT blocks (0 MiB weights, no pixel upload buffer) to maximize R0 KV headroom;
+        # Rank 1 owns patch+pos+0..13 (~122 MiB Q4_0), Rank 2 owns 14..26+merger (~123 MiB Q4_0).
+        r1_n = (depth + 1) // 2  # 14
         if rank == 0:
-            return tuple(range(0, r0_n))
+            return ()
         if rank == 1:
-            return tuple(range(r0_n, r0_n + r1_n))
-        return tuple(range(r0_n + r1_n, depth))
+            return tuple(range(0, r1_n))
+        return tuple(range(r1_n, depth))
     raise ValueError(f"Unsupported world_size={world_size} for Qwen4 vision")
 
 
@@ -147,7 +146,7 @@ def load_qwen4_vision_weights(
     device: torch.device,
 ) -> Qwen4VisionWeights:
     owned = vision_owned_blocks(rank, world_size, vcfg.depth)
-    has_patch = (rank == 0) if world_size in (1, 3) else (rank == 1)
+    has_patch = (rank == 0) if world_size == 1 else (rank == 1)
     has_merger = (rank == world_size - 1)
     alloc = 0
 
@@ -256,7 +255,7 @@ class VisionMetadata:
 
 @dataclass(frozen=True)
 class VisionInputs:
-    vision_pixel_values: torch.Tensor
+    vision_pixel_values: torch.Tensor | None
     vision_interpolation_indices: torch.Tensor
     vision_interpolation_weights: torch.Tensor
     vision_position_ids: torch.Tensor
@@ -267,12 +266,20 @@ class VisionInputs:
     vision_feature_offset: torch.Tensor
 
     @classmethod
-    def allocate(cls, device: torch.device, *, persistent_pixels: bool = True) -> VisionInputs:
+    def allocate(
+        cls,
+        device: torch.device,
+        *,
+        allocate_pixels: bool = True,
+        persistent_pixels: bool = True,
+    ) -> VisionInputs:
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
 
-        if persistent_pixels:
-            # Pack the 12 MiB FP32 pixel upload buffer into PersistentTensorArena on Rank 0 (0 B slab slack).
+        if not allocate_pixels:
+            pixel_values = None
+        elif persistent_pixels:
+            # Pack the 12 MiB FP32 pixel upload buffer into PersistentTensorArena on the ViT entry rank.
             pixel_values = persistent_empty((PATCHES, 1536), torch.float32, device)
             pixel_values.zero_()
         else:
@@ -290,7 +297,11 @@ class VisionInputs:
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+            if getattr(self, name) is not None
+        }
 
 
 class PreparedQwen4Vision:
@@ -318,8 +329,11 @@ class PreparedQwen4Vision:
         self.device = device
 
         spatial_dim = config.head_dim // 2  # 36
-        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim))
-        self.inv_freq = persistent_copy(inv_freq.to(device))
+        if weights.blocks:
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim))
+            self.inv_freq: torch.Tensor | None = persistent_copy(inv_freq.to(device))
+        else:
+            self.inv_freq = None
 
         self.padded_head_dim = 128
         self.head_pad = self.padded_head_dim - config.head_dim  # 56
@@ -470,7 +484,7 @@ class PreparedQwen4Vision:
         output_rows = torch.arange(N // 4, device=self.device)
         return result.masked_fill((output_rows >= metadata.num_patches // 4)[:, None], 0)
 
-    def __call__(self, pixels: torch.Tensor, metadata: VisionMetadata) -> torch.Tensor:
+    def __call__(self, pixels: torch.Tensor | None, metadata: VisionMetadata) -> torch.Tensor:
         cfg = self.config
         N = self.capacity
         hid = cfg.hidden_size
@@ -479,6 +493,7 @@ class PreparedQwen4Vision:
         live_features = (live_patches // 4).contiguous()
 
         if self.world_size == 1:
+            assert pixels is not None
             hidden = self._run_patch_embed(pixels, metadata)
             hidden = self._run_blocks(hidden, metadata)
             return self._run_merger(hidden, metadata)
@@ -487,6 +502,7 @@ class PreparedQwen4Vision:
         if self.world_size == 2:
             merged_send: torch.Tensor | None = None
             if self.rank == 1:
+                assert pixels is not None
                 hidden = self._run_patch_embed(pixels, metadata)
                 hidden = self._run_blocks(hidden, metadata)
                 merged_send = self._run_merger(hidden, metadata)
@@ -500,24 +516,13 @@ class PreparedQwen4Vision:
                 return out_r0
             return torch.empty((1, out_hid), dtype=torch.bfloat16, device=self.device)
 
-        # PP=3 unidirectional ring: Rank 0 (patch+pos+0..1) -> Rank 1 (2..14) -> Rank 2 (15..26+merger) -> Rank 0
-        h_send_r0: torch.Tensor | None = None
-        if self.rank == 0:
-            hidden = self._run_patch_embed(pixels, metadata)
-            h_send_r0 = self._run_blocks(hidden, metadata) if self.block_ops else hidden
-            del hidden
-
-        h_recv_r1 = torch.empty((N, hid), dtype=torch.bfloat16, device=self.device) if self.rank == 1 else None
-        self.bridge.send_recv(
-            0, 1, h_send_r0, h_recv_r1, d_active_m=live_patches, row_bytes=hid * 2,
-        )
-        del h_send_r0
-
+        # PP=3 ring: Rank 1 (patch+pos+0..13) -> Rank 2 (14..26+merger) -> Rank 0 (recv & publish only)
         h_send_r1: torch.Tensor | None = None
         if self.rank == 1:
-            assert h_recv_r1 is not None
-            h_send_r1 = self._run_blocks(h_recv_r1, metadata)
-            del h_recv_r1
+            assert pixels is not None
+            hidden = self._run_patch_embed(pixels, metadata)
+            h_send_r1 = self._run_blocks(hidden, metadata) if self.block_ops else hidden
+            del hidden
 
         h_recv_r2 = torch.empty((N, hid), dtype=torch.bfloat16, device=self.device) if self.rank == 2 else None
         self.bridge.send_recv(
@@ -607,11 +612,12 @@ class PreparedQwen4VisionGeneration:
         valid &= (i.vision_cu_seqlens[0] == 0) & (i.vision_cu_seqlens[1] == count)
         valid &= (self.feature_slot >= 0) & (self.feature_slot < self.image_slots)
         live = torch.arange(capacity, device=count.device) < count
-        pixels = i.vision_pixel_values[:capacity]
+        pixels = i.vision_pixel_values[:capacity] if i.vision_pixel_values is not None else None
         indices = i.vision_interpolation_indices[:capacity]
         weights = i.vision_interpolation_weights[:capacity]
         positions = i.vision_position_ids[:capacity]
-        valid &= (~live[:, None] | torch.isfinite(pixels)).all()
+        if pixels is not None:
+            valid &= (~live[:, None] | torch.isfinite(pixels)).all()
         valid &= (~live[:, None] | ((indices >= 0) & (indices < e.config.num_position_embeddings))).all()
         valid &= (~live[:, None] | ((weights >= 0.0) & (weights <= 1.0))).all()
         valid &= (~live[:, None] | ((positions >= 0) & (positions < PATCHES))).all()
@@ -623,7 +629,12 @@ class PreparedQwen4VisionGeneration:
             torch.where(valid, i.vision_cu_seqlens, 0),
             torch.where(valid, count, 0),
         )
-        output = e(torch.where(valid & live[:, None], pixels.to(torch.bfloat16), 0.0), m)
+        sanitized_pixels = (
+            torch.where(valid & live[:, None], pixels.to(torch.bfloat16), 0.0)
+            if pixels is not None
+            else None
+        )
+        output = e(sanitized_pixels, m)
         live_features = m.num_patches // 4
         if self.rank == 0:
             assert self.publish is not None
